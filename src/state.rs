@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: EUPL-1.2
 
-//! The connection state machine, kept free of UI code so it can be tested.
+//! The state machine of one connection, kept free of UI code so it can be tested. The agent
+//! keeps one per profile.
 
-use crate::{
-    login::LoginResult,
-    tunnel::{Ended, TunnelCommand},
-};
+use crate::{login::LoginResult, tunnel::Ended};
 use cosmic_applet_fortivpn::{
     protocol::{Event, HelperError, UntrustedCert},
     saml::SamlId,
@@ -62,7 +60,8 @@ pub enum Failure {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     None,
-    Send(TunnelCommand),
+    /// Stop this connection's helper (close its stdin).
+    StopHelper,
     /// Start the helper for the active profile; the agent builds the request (login,
     /// credentials, intermediate certificate).
     StartHelper,
@@ -90,9 +89,15 @@ impl Status {
         )
     }
 
+    /// Whether the connection is being set up or runs: a helper runs, or the certificate check
+    /// or the login is under way.
+    pub fn is_busy(&self) -> bool {
+        self.is_active() || matches!(self, Self::Checking | Self::LoggingIn)
+    }
+
     /// Starts a connection: first the certificate check.
     pub fn connect(&mut self) -> Effect {
-        if self.is_active() || matches!(self, Self::Checking | Self::LoggingIn) {
+        if self.is_busy() {
             return Effect::None;
         }
         *self = Self::Checking;
@@ -157,7 +162,7 @@ impl Status {
             return Effect::None;
         }
         *self = Self::Failed(failure);
-        Effect::Send(TunnelCommand::Disconnect)
+        Effect::StopHelper
     }
 
     pub fn disconnect(&mut self) -> Effect {
@@ -167,7 +172,7 @@ impl Status {
             | Self::WaitingForLogin
             | Self::Connected { .. } => {
                 *self = Self::Disconnecting;
-                Effect::Send(TunnelCommand::Disconnect)
+                Effect::StopHelper
             }
             Self::Checking | Self::LoggingIn | Self::CertUntrusted(_) | Self::Failed(_) => {
                 *self = Self::Disconnected;
@@ -194,7 +199,8 @@ impl Status {
             Event::AuthFailed => *self = Self::Failed(Failure::AuthFailed),
             Event::Error(err) => *self = Self::Failed(failure_from(err)),
             Event::Exited(_) => self.on_exit(),
-            Event::Log(line) => tracing::info!(%line, "openfortivpn"),
+            // The agent logs these with the profile they belong to.
+            Event::Log(_) => {}
             Event::SamlReady | Event::SamlReceived | Event::Up => {}
         }
         Effect::None
@@ -291,7 +297,7 @@ mod tests {
         assert_eq!(status, Status::Connecting);
         status.on_event(Event::Up, now);
         assert_eq!(status, Status::Connected { since: now });
-        assert_eq!(status.disconnect(), Effect::Send(TunnelCommand::Disconnect));
+        assert_eq!(status.disconnect(), Effect::StopHelper);
         assert_eq!(status, Status::Disconnecting);
         status.on_event(Event::Exited(Some(0)), now);
         assert_eq!(status, Status::Disconnected);
@@ -343,7 +349,7 @@ mod tests {
         let mut status = Status::WaitingForLogin;
         assert_eq!(
             status.fail(Failure::Other("refused".into())),
-            Effect::Send(TunnelCommand::Disconnect)
+            Effect::StopHelper
         );
         assert_eq!(status, Status::Failed(Failure::Other("refused".into())));
         // The helper's exit keeps the failure shown.

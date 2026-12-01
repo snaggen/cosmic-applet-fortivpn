@@ -1,31 +1,38 @@
 // SPDX-License-Identifier: EUPL-1.2
 
-//! Runs the root helper through pkexec and reports its events to the applet.
+//! Runs the root helpers through pkexec and reports their events to the agent.
 //!
 //! The subscription first sends [`Update::Ready`] with a sender for [`TunnelCommand`]s.
-//! A connect starts `pkexec <helper>`, writes the request line, and keeps the helper's stdin
-//! open; a disconnect closes it, which makes the helper stop openfortivpn.
+//! A connect starts `pkexec <helper>` for its profile, writes the request line, and keeps the
+//! helper's stdin open; a disconnect closes it, which makes the helper stop openfortivpn.
+//! Each profile has its own helper, so tunnels run side by side; every update names its
+//! profile.
 
-use cosmic::iced::{Subscription, futures::SinkExt, stream};
+use cosmic::iced::{
+    Subscription,
+    futures::{SinkExt, channel::mpsc::Sender},
+    stream,
+};
 use cosmic_applet_fortivpn::{
     HELPER_NAME, LIBEXEC_DIR,
+    profile::ProfileId,
     protocol::{Event, Request},
 };
-use std::process::Stdio;
+use std::{collections::HashMap, process::Stdio};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
 };
 
 /// Most of pkexec's stderr kept for an error message.
 const MAX_STDERR: u64 = 4096;
 
-/// Requests from the applet to the tunnel task.
+/// Requests from the agent to the tunnel task.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TunnelCommand {
     Connect(Request),
-    Disconnect,
+    Disconnect(ProfileId),
 }
 
 /// What the tunnel task reports.
@@ -33,10 +40,10 @@ pub enum TunnelCommand {
 pub enum Update {
     /// The task is running and takes commands through this sender.
     Ready(mpsc::UnboundedSender<TunnelCommand>),
-    /// An event from the helper.
-    Event(Event),
-    /// The helper process ended.
-    Ended(Ended),
+    /// An event from a profile's helper.
+    Event(ProfileId, Event),
+    /// A profile's helper process ended.
+    Ended(ProfileId, Ended),
 }
 
 /// How the pkexec process ended. Only interesting when the helper reported nothing itself,
@@ -54,26 +61,56 @@ pub fn subscription() -> Subscription<Update> {
     Subscription::run(|| stream::channel(32, run))
 }
 
-async fn run(mut output: cosmic::iced::futures::channel::mpsc::Sender<Update>) {
+/// What a running helper reports back to the task: it ended.
+struct Finished(ProfileId, Ended);
+
+async fn run(mut output: Sender<Update>) {
     let (tx, mut commands) = mpsc::unbounded_channel();
     if output.send(Update::Ready(tx)).await.is_err() {
         return;
     }
-    while let Some(command) = commands.recv().await {
-        if let TunnelCommand::Connect(request) = command {
-            let ended = run_helper(&request, &mut commands, &mut output).await;
-            if output.send(Update::Ended(ended)).await.is_err() {
-                return;
+    // Dropping a profile's sender closes its helper's stdin.
+    let mut running: HashMap<ProfileId, oneshot::Sender<()>> = HashMap::new();
+    let (finished_tx, mut finished) = mpsc::unbounded_channel::<Finished>();
+    loop {
+        tokio::select! {
+            command = commands.recv() => match command {
+                Some(TunnelCommand::Connect(request)) => {
+                    let id = request.profile.clone();
+                    if running.contains_key(&id) {
+                        tracing::warn!(%id, "a helper already runs for this profile");
+                        continue;
+                    }
+                    let (stop_tx, stop) = oneshot::channel();
+                    running.insert(id.clone(), stop_tx);
+                    let output = output.clone();
+                    let finished_tx = finished_tx.clone();
+                    tokio::spawn(async move {
+                        let ended = run_helper(&request, stop, output).await;
+                        let _ = finished_tx.send(Finished(request.profile, ended));
+                    });
+                }
+                Some(TunnelCommand::Disconnect(id)) => {
+                    running.remove(&id);
+                }
+                // The agent is gone: dropping `running` stops every helper.
+                None => return,
+            },
+            Some(Finished(id, ended)) = finished.recv() => {
+                running.remove(&id);
+                if output.send(Update::Ended(id, ended)).await.is_err() {
+                    return;
+                }
             }
         }
     }
 }
 
-/// Runs one helper process until it exits.
+/// Runs one helper process until it exits. `stop` fires, or is dropped, to disconnect.
 async fn run_helper(
     request: &Request,
-    commands: &mut mpsc::UnboundedReceiver<TunnelCommand>,
-    output: &mut cosmic::iced::futures::channel::mpsc::Sender<Update>,
+    mut stop: oneshot::Receiver<()>,
+    mut output: Sender<Update>,
 ) -> Ended {
     let helper = format!("{LIBEXEC_DIR}/{HELPER_NAME}");
     let mut child = match Command::new("pkexec")
@@ -104,28 +141,28 @@ async fn run_helper(
 
     if let Some(stdout) = child.stdout.take() {
         let mut lines = BufReader::new(stdout).lines();
-        let mut commands_open = true;
+        let mut stopping = false;
         loop {
             tokio::select! {
                 line = lines.next_line() => match line {
                     Ok(Some(line)) => {
                         if let Some(event) = Event::parse(&line)
-                            && output.send(Update::Event(event)).await.is_err()
+                            && output
+                                .send(Update::Event(request.profile.clone(), event))
+                                .await
+                                .is_err()
                         {
                             break;
                         }
                     }
                     Ok(None) | Err(_) => break,
                 },
-                command = commands.recv(), if commands_open => match command {
-                    // Closing stdin tells the helper to disconnect.
-                    Some(TunnelCommand::Disconnect) => stdin = None,
-                    Some(TunnelCommand::Connect(_)) => {}
-                    None => {
-                        commands_open = false;
-                        stdin = None;
-                    }
-                },
+                // Closing stdin tells the helper to disconnect; its output runs on until it
+                // has cleaned up.
+                _ = &mut stop, if !stopping => {
+                    stopping = true;
+                    stdin = None;
+                }
             }
         }
     }

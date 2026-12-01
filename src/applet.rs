@@ -5,12 +5,11 @@
 //! The panel runs one applet per output, so the applet only shows the agent's state and
 //! forwards the user's clicks to it ([`crate::client`]). The agent owns the tunnel.
 //!
-//! The popover lists the VPN accounts (profiles), each with its own connect button; one
-//! tunnel runs at a time, so connecting one disconnects another. Below it, expandable
-//! settings add, change and remove accounts.
+//! The popover lists the VPN accounts (profiles), each with its own state and connect button.
+//! One tunnel runs at a time, so connecting one disconnects another. Below the list, expandable settings add, change and remove accounts.
 
 use crate::{
-    bus::{AgentProxy, ProfileInfo, Snapshot, State},
+    bus::{AgentProxy, ConnectionInfo, ProfileInfo, Snapshot, State},
     client::{self, ClientUpdate},
     fl,
 };
@@ -82,7 +81,7 @@ pub enum Message {
     PopupClosed(Id),
     Client(ClientUpdate),
     Connect(String),
-    Disconnect,
+    Disconnect(String),
     ToggleSettings,
     /// Open the form: for a profile, or `None` for a new one.
     EditProfile(Option<String>),
@@ -161,8 +160,8 @@ impl cosmic::Application for Applet {
             Message::Connect(id) => {
                 return self.call(move |agent| async move { agent.connect(&id).await });
             }
-            Message::Disconnect => {
-                return self.call(|agent| async move { agent.disconnect().await });
+            Message::Disconnect(id) => {
+                return self.call(move |agent| async move { agent.disconnect(&id).await });
             }
             Message::ToggleSettings => {
                 self.settings_open = !self.settings_open;
@@ -341,17 +340,21 @@ impl Applet {
         })
     }
 
-    /// Icon, "OpenFortiVPN", and the state of the active profile.
+    /// Icon, "OpenFortiVPN", the overall state, and the profiles it is about.
     fn headline(&self) -> Element<'_, Message> {
         let spacing = theme::active().cosmic().spacing;
         let mut details = column![
             text::heading(fl!("vpn")),
             text::caption(status_text(self.snapshot.as_ref()))
         ];
-        if let Some(profile) = self.snapshot.as_ref().and_then(Snapshot::active_profile)
-            && self.snapshot.as_ref().map(|s| s.state) != Some(State::Disconnected)
-        {
-            details = details.push(text::caption(profile.name.clone()));
+        if let Some(snapshot) = &self.snapshot {
+            let names: Vec<String> = headline_connections(snapshot)
+                .iter()
+                .map(|c| snapshot.profile_name(&c.id))
+                .collect();
+            if !names.is_empty() {
+                details = details.push(text::caption(names.join(", ")));
+            }
         }
         row![
             icon::icon(panel_icon(self.snapshot.as_ref())).size(24),
@@ -362,39 +365,38 @@ impl Applet {
         .into()
     }
 
-    /// The profiles, each with its connect or disconnect button.
+    /// The profiles, each with its state and its connect or disconnect button.
     fn profile_list<'a>(&'a self, snapshot: &'a Snapshot) -> Element<'a, Message> {
         let spacing = theme::active().cosmic().spacing;
         let mut list = column![].spacing(spacing.space_xs);
         for profile in &snapshot.profiles {
-            let active = profile.id == snapshot.active;
-            let busy = active
-                && matches!(
-                    snapshot.state,
-                    State::Connecting
-                        | State::WaitingForLogin
-                        | State::Connected
-                        | State::CertUntrusted
-                        | State::Reconnecting
-                );
-            let action: Element<'_, Message> = if busy {
-                button::standard(fl!("disconnect"))
-                    .on_press(Message::Disconnect)
-                    .into()
-            } else if active && snapshot.state == State::Disconnecting {
-                button::standard(fl!("disconnect")).into()
-            } else {
-                button::suggested(fl!("connect"))
+            let state = snapshot
+                .connection(&profile.id)
+                .map_or(State::Disconnected, |c| c.state);
+            let action: Element<'_, Message> = match state {
+                State::Connecting
+                | State::WaitingForLogin
+                | State::Connected
+                | State::CertUntrusted
+                | State::Reconnecting => button::standard(fl!("disconnect"))
+                    .on_press(Message::Disconnect(profile.id.clone()))
+                    .into(),
+                State::Disconnecting => button::standard(fl!("disconnect")).into(),
+                State::Disconnected | State::Failed => button::suggested(fl!("connect"))
                     .on_press(Message::Connect(profile.id.clone()))
-                    .into()
+                    .into(),
+            };
+            // The address while idle, the state otherwise.
+            let caption = match snapshot.connection(&profile.id) {
+                Some(connection) if connection.state != State::Disconnected => {
+                    connection_status_text(connection)
+                }
+                _ => profile.address.clone(),
             };
             list = list.push(
                 row![
-                    column![
-                        text::body(profile.name.clone()),
-                        text::caption(profile.address.clone())
-                    ]
-                    .width(Length::Fill),
+                    column![text::body(profile.name.clone()), text::caption(caption)]
+                        .width(Length::Fill),
                     action
                 ]
                 .align_y(Alignment::Center),
@@ -403,29 +405,51 @@ impl Applet {
         padded_control(list).into()
     }
 
-    /// What the active profile's state needs explained: the tunnel's details, or a problem.
+    /// What the connections need explained: each tunnel's details, or a problem. With several
+    /// connections each is headed by its profile's name.
     fn body<'a>(&'a self, snapshot: &'a Snapshot) -> Option<Element<'a, Message>> {
+        let spacing = theme::active().cosmic().spacing;
         if !snapshot.profiles_error.is_empty() {
             let reason = snapshot.profiles_error.clone();
             return Some(text::body(fl!("gateway-unreadable", reason = reason)).into());
         }
-        match snapshot.state {
-            State::Connected => Some(self.tunnel_details(snapshot)),
-            State::Failed => Some(text::body(failure_text(snapshot)).into()),
-            State::CertUntrusted => Some(text::body(fl!("cert-untrusted-hint")).into()),
-            _ => None,
+        let blocks: Vec<(String, Element<'a, Message>)> = snapshot
+            .connections
+            .iter()
+            .filter_map(|connection| {
+                let block: Element<'a, Message> = match connection.state {
+                    State::Connected => self.tunnel_details(connection),
+                    State::Failed => text::body(failure_text(connection)).into(),
+                    State::CertUntrusted => text::body(fl!("cert-untrusted-hint")).into(),
+                    _ => return None,
+                };
+                Some((snapshot.profile_name(&connection.id), block))
+            })
+            .collect();
+        if blocks.is_empty() {
+            return None;
         }
+        let headed = blocks.len() > 1;
+        let mut body = column![].spacing(spacing.space_s);
+        for (name, block) in blocks {
+            body = if headed {
+                body.push(column![text::caption_heading(name), block].spacing(spacing.space_xxxs))
+            } else {
+                body.push(block)
+            };
+        }
+        Some(body.into())
     }
 
-    /// Address, uptime and traffic of the tunnel.
-    fn tunnel_details(&self, snapshot: &Snapshot) -> Element<'_, Message> {
+    /// Address, uptime and traffic of a tunnel.
+    fn tunnel_details(&self, connection: &ConnectionInfo) -> Element<'_, Message> {
         let spacing = theme::active().cosmic().spacing;
         let separator = fl!("decimal-separator");
         let uptime = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |now| now.as_secs())
-            .saturating_sub(snapshot.connected_since);
-        let traffic = snapshot.traffic;
+            .saturating_sub(connection.connected_since);
+        let traffic = connection.traffic;
         let amount = |total: u64, rate: u64| {
             format!(
                 "{}  ({}/s)",
@@ -434,8 +458,8 @@ impl Applet {
             )
         };
         let mut rows = column![].spacing(spacing.space_xxxs);
-        if !snapshot.address.is_empty() {
-            rows = rows.push(detail_row(fl!("address"), snapshot.address.clone()));
+        if !connection.address.is_empty() {
+            rows = rows.push(detail_row(fl!("address"), connection.address.clone()));
         }
         rows.push(detail_row(fl!("uptime"), format_duration(uptime)))
             .push(detail_row(
@@ -499,8 +523,9 @@ impl Applet {
     /// One profile in the settings: change, remove, and its trusted certificate.
     fn profile_settings(&self, snapshot: &Snapshot, profile: &ProfileInfo) -> Element<'_, Message> {
         let spacing = theme::active().cosmic().spacing;
-        let in_use = profile.id == snapshot.active
-            && !matches!(snapshot.state, State::Disconnected | State::Failed);
+        let in_use = snapshot
+            .connection(&profile.id)
+            .is_some_and(|c| !matches!(c.state, State::Disconnected | State::Failed));
         let idle = !in_use && !snapshot.configuring;
         let mut change = button::text(fl!("change"));
         let mut remove = button::text(fl!("remove"));
@@ -621,29 +646,62 @@ fn panel_icon(snapshot: Option<&Snapshot>) -> icon::Handle {
     icon::from_name(name).symbolic(true).handle()
 }
 
-fn status_text(snapshot: Option<&Snapshot>) -> String {
-    match snapshot.map(|s| s.state) {
-        None => fl!("status-unavailable"),
-        Some(State::Disconnected) => fl!("status-disconnected"),
-        // The login window or the browser dialog shows when the login needs the user;
-        // otherwise it runs unseen, so the applet only says it is connecting.
-        Some(State::Connecting | State::WaitingForLogin) => fl!("status-connecting"),
-        Some(State::Connected) => fl!("status-connected"),
-        Some(State::Disconnecting) => fl!("status-disconnecting"),
-        Some(State::Reconnecting) => fl!("status-reconnecting"),
-        Some(State::CertUntrusted) => fl!("status-cert-untrusted"),
-        // A tunnel that went down is interrupted, not a failed attempt.
-        Some(State::Failed) => match snapshot.map(|s| s.failure.as_str()) {
-            Some("lost" | "stopped") => fl!("status-interrupted"),
-            _ => fl!("status-failed"),
-        },
+/// The connections the headline is about: the tunnels that are up, or else the most recent
+/// connection in the overall state.
+fn headline_connections(snapshot: &Snapshot) -> Vec<&ConnectionInfo> {
+    match snapshot.state {
+        State::Disconnected => Vec::new(),
+        State::Connected => snapshot
+            .connections
+            .iter()
+            .filter(|c| c.state == State::Connected)
+            .collect(),
+        state => snapshot
+            .connections
+            .iter()
+            .find(|c| c.state == state)
+            .into_iter()
+            .collect(),
     }
 }
 
-/// The failure in `snapshot`, translated. Also the agent's notification text.
-pub(crate) fn failure_text(snapshot: &Snapshot) -> String {
-    let reason = snapshot.failure_detail.clone();
-    match snapshot.failure.as_str() {
+/// The overall state in words.
+fn status_text(snapshot: Option<&Snapshot>) -> String {
+    let Some(snapshot) = snapshot else {
+        return fl!("status-unavailable");
+    };
+    let shown = headline_connections(snapshot);
+    match (snapshot.state, shown.first()) {
+        (_, Some(connection)) => connection_status_text(connection),
+        (state, None) => state_text(state, ""),
+    }
+}
+
+/// One connection's state in words.
+fn connection_status_text(connection: &ConnectionInfo) -> String {
+    state_text(connection.state, &connection.failure)
+}
+
+fn state_text(state: State, failure: &str) -> String {
+    match state {
+        State::Disconnected => fl!("status-disconnected"),
+        // The login window or the browser dialog shows when the login needs the user;
+        // otherwise it runs unseen, so the applet only says it is connecting.
+        State::Connecting | State::WaitingForLogin => fl!("status-connecting"),
+        State::Connected => fl!("status-connected"),
+        State::Disconnecting => fl!("status-disconnecting"),
+        State::Reconnecting => fl!("status-reconnecting"),
+        State::CertUntrusted => fl!("status-cert-untrusted"),
+        // A tunnel that went down is interrupted, not a failed attempt.
+        State::Failed if matches!(failure, "lost" | "stopped") => fl!("status-interrupted"),
+        State::Failed => fl!("status-failed"),
+    }
+}
+
+/// A connection's failure, translated. Also the agent's notification text.
+pub(crate) fn failure_text(connection: &ConnectionInfo) -> String {
+    let reason = connection.failure_detail.clone();
+    match connection.failure.as_str() {
         "not-configured" => fl!("error-not-configured"),
         "busy" => fl!("error-busy"),
         "auth-failed" => fl!("error-auth-failed"),

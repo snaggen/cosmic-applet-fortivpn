@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: EUPL-1.2
 
-//! The agent: one process per user session that owns the tunnel and shows dialogs.
+//! The agent: one process per user session that owns the tunnels and shows dialogs.
 //!
 //! Started through D-Bus activation (`cosmic-applet-fortivpn --agent`). It runs the root
-//! helper, keeps the connection state, serves it to the applets over the session bus
+//! helpers, keeps the connection state, serves it to the applets over the session bus
 //! ([`crate::bus`]), and opens a window in front of the user whenever they must act: to
-//! trust a certificate, or to log in in the browser. It has no window otherwise.
+//! trust a certificate, to give a password, or to log in in the browser. It has no window
+//! otherwise.
+//!
+//! Each profile has its own [`Connection`]. One runs at a time: connecting a profile
+//! disconnects the others first. Dialogs are shown one at a time, in the order the
+//! connections were started.
 
 use crate::{
-    bus::{self, AgentCommand, BusUpdate, Snapshot},
+    bus::{self, AgentCommand, BusUpdate, ConnectionInfo, Snapshot},
     fl, keyring,
     liveness::{self, STALL_BEFORE_PROBE, STALL_WITHOUT_PROBE, Watch},
     login::{self, LoginResult},
@@ -41,6 +46,7 @@ use cosmic_applet_fortivpn::{
     protocol::{Credentials, Event, Login, Request, UntrustedCert},
 };
 use std::{
+    collections::BTreeMap,
     net::IpAddr,
     time::{Duration, Instant},
 };
@@ -74,12 +80,20 @@ pub fn run() -> cosmic::iced::Result {
     cosmic::app::run::<Agent>(settings, ())
 }
 
-/// The dialog the agent shows, if any.
+/// The dialog the agent shows, if any, and the profile it is about.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Dialog {
-    Cert(UntrustedCert),
-    Login,
-    Password,
+    Cert(ProfileId, UntrustedCert),
+    Login(ProfileId),
+    Password(ProfileId),
+}
+
+impl Dialog {
+    fn profile(&self) -> &ProfileId {
+        match self {
+            Self::Cert(id, _) | Self::Login(id) | Self::Password(id) => id,
+        }
+    }
 }
 
 /// The password dialog's fields.
@@ -93,28 +107,12 @@ struct PasswordForm {
     error: Option<String>,
 }
 
-struct Agent {
-    core: Core,
+/// One profile's connection: its state, and what is known about its tunnel and the attempt
+/// under way.
+struct Connection {
     status: Status,
-    /// The VPN accounts an admin set up.
-    profiles: Vec<Profile>,
-    /// Why some profiles could not be read.
-    profiles_error: Option<String>,
-    /// The profile of the current or last connection.
-    active: Option<ProfileId>,
-    /// Connect this profile once the current connection is down.
-    pending_connect: Option<ProfileId>,
-    tunnel: Option<UnboundedSender<TunnelCommand>>,
-    /// Publishes snapshots on the bus, once it is served.
-    bus: Option<UnboundedSender<Snapshot>>,
-    published: Option<Snapshot>,
-    /// A configure helper runs (waiting for the admin password).
-    configuring: bool,
-    configure_error: Option<String>,
-    /// The open dialog window.
-    dialog: Option<(Id, Dialog)>,
-    /// The "always trust this certificate" checkbox.
-    always_trust: bool,
+    /// When the user (or a reconnect) last started it. Orders dialogs and the panel state.
+    started: Instant,
     /// The certificate the user trusted in this session, for the login window. A certificate
     /// trusted once is only in a root-only file, so the agent keeps its own note of it.
     session_trust: Option<CertDigest>,
@@ -131,28 +129,133 @@ struct Agent {
     nameservers: Vec<IpAddr>,
     watch: Watch,
     probing: bool,
+    /// A reconnect in progress (only with `auto_reconnect`).
+    reconnect: Option<Reconnect>,
+    /// The number of the current certificate check; a late result of another is ignored.
+    cert_check: u64,
+    /// The gateway certificate's digest and the intermediate fetched through AIA that makes it
+    /// validate, for this attempt.
+    intermediate: Option<(CertDigest, Vec<u8>)>,
+    /// Credentials for this attempt of a password profile; taken when the helper starts.
+    credentials: Option<Credentials>,
+    /// The password dialog is wanted.
+    asking_password: bool,
+    password_form: PasswordForm,
+}
+
+impl Connection {
+    fn new() -> Self {
+        Self {
+            status: Status::Disconnected,
+            started: Instant::now(),
+            session_trust: None,
+            login: None,
+            browser_login: false,
+            interface: None,
+            address: None,
+            meter: Meter::default(),
+            traffic: Traffic::default(),
+            nameservers: Vec::new(),
+            watch: Watch::default(),
+            probing: false,
+            reconnect: None,
+            cert_check: 0,
+            intermediate: None,
+            credentials: None,
+            asking_password: false,
+            password_form: PasswordForm::default(),
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        matches!(self.status, Status::Connected { .. })
+    }
+
+    /// Clears what was known about the last tunnel.
+    fn forget_tunnel(&mut self) {
+        self.interface = None;
+        self.address = None;
+        self.meter = Meter::default();
+        self.traffic = Traffic::default();
+        self.nameservers.clear();
+        self.watch = Watch::default();
+        self.probing = false;
+    }
+
+    /// Keeps the interface name, address and DNS servers that pppd and openfortivpn log.
+    fn note_tunnel_detail(&mut self, line: &str) {
+        match TunnelDetail::parse(line) {
+            Some(TunnelDetail::Interface(name)) => self.interface = Some(name),
+            Some(TunnelDetail::LocalAddress(address)) => self.address = Some(address),
+            Some(TunnelDetail::Nameservers(servers)) => self.nameservers = servers,
+            None => {}
+        }
+    }
+
+    /// Stops the login window once the login is no longer wanted, ends the browser fallback
+    /// once openfortivpn no longer waits for the login, and the password dialog once no
+    /// login runs.
+    fn end_login_if_done(&mut self) {
+        if self.status != Status::LoggingIn {
+            if let Some(login) = self.login.take() {
+                login.abort();
+            }
+            self.asking_password = false;
+        }
+        if self.status != Status::WaitingForLogin {
+            self.browser_login = false;
+        }
+    }
+
+    /// The dialog this connection needs, if any.
+    fn wanted_dialog(&self, id: &ProfileId) -> Option<Dialog> {
+        match &self.status {
+            Status::CertUntrusted(cert) => Some(Dialog::Cert(id.clone(), cert.clone())),
+            // The login window speaks for itself; the dialog only points at the browser.
+            Status::WaitingForLogin if self.browser_login => Some(Dialog::Login(id.clone())),
+            Status::LoggingIn if self.asking_password => Some(Dialog::Password(id.clone())),
+            _ => None,
+        }
+    }
+
+    fn info(&self, id: &ProfileId) -> ConnectionInfo {
+        ConnectionInfo::new(id, &self.status)
+            .with_tunnel(self.address.as_deref(), self.traffic)
+            .with_reconnect(self.reconnect.is_some())
+    }
+}
+
+struct Agent {
+    core: Core,
+    /// The VPN accounts an admin set up.
+    profiles: Vec<Profile>,
+    /// Why some profiles could not be read.
+    profiles_error: Option<String>,
+    /// The connections of the profiles tried in this session.
+    connections: BTreeMap<ProfileId, Connection>,
+    /// Connect this profile once the others are down (switching profiles).
+    pending_connect: Option<ProfileId>,
+    tunnel: Option<UnboundedSender<TunnelCommand>>,
+    /// Publishes snapshots on the bus, once it is served.
+    bus: Option<UnboundedSender<Snapshot>>,
+    published: Option<Snapshot>,
+    /// A configure helper runs (waiting for the admin password).
+    configuring: bool,
+    configure_error: Option<String>,
+    /// The open dialog window.
+    dialog: Option<(Id, Dialog)>,
+    /// The "always trust this certificate" checkbox.
+    always_trust: bool,
     /// Holds or releases logind's sleep inhibitor.
     sleep_lock: Option<UnboundedSender<bool>>,
     holding_sleep: bool,
     /// The agent's settings, `None` if cosmic-config cannot be used.
     config: Option<cosmic_config::Config>,
     auto_reconnect: bool,
-    /// A reconnect in progress (only with `auto_reconnect`).
-    reconnect: Option<Reconnect>,
-    /// Numbers reconnects, so a cancelled one's timer is ignored.
-    reconnects: u64,
-    /// The tunnel was up when the system went to sleep: reconnect after resume.
-    connect_after_resume: bool,
-    /// Numbers certificate checks, so a late result of a cancelled one is ignored.
-    cert_checks: u64,
-    /// The gateway certificate's digest and the intermediate fetched through AIA that makes it
-    /// validate, for this attempt.
-    intermediate: Option<(CertDigest, Vec<u8>)>,
-    /// Credentials for this attempt of a password profile; taken when the helper starts.
-    credentials: Option<Credentials>,
-    /// The password dialog is up.
-    asking_password: bool,
-    password_form: PasswordForm,
+    /// Numbers reconnects and certificate checks, so a cancelled one's result is ignored.
+    serial: u64,
+    /// The profiles that were up when the system went to sleep: reconnect after resume.
+    connect_after_resume: Vec<ProfileId>,
 }
 
 /// What a status change meant for reconnecting.
@@ -168,10 +271,11 @@ enum ReconnectStep {
 enum Message {
     Tunnel(tunnel::Update),
     Bus(BusUpdate),
-    /// The configure helper finished; on success, whether to connect next.
-    Configured(Result<(), String>, bool),
+    /// The configure helper finished; on success, the profile to connect next.
+    Configured(Result<(), String>, Option<ProfileId>),
     LoginPageOpened(Result<(), String>),
     AlwaysTrust(bool),
+    /// The buttons and fields of the dialog shown: they act on its profile.
     Trust,
     OpenLoginPage,
     /// Cancel in a dialog, or its window closed.
@@ -179,33 +283,37 @@ enum Message {
     WindowClosed(Id),
     /// Drag on a dialog's header bar: move the window.
     Drag(Id),
-    /// Certificate check `id` finished.
-    CertChecked(u64, Result<CertCheck, String>),
-    /// The keyring's answer for the active profile: the stored password, if any.
-    StoredPassword(Result<Option<String>, String>),
+    /// Certificate check `n` of a profile finished.
+    CertChecked(ProfileId, u64, Result<CertCheck, String>),
+    /// The keyring's answer for a profile: the stored password, if any.
+    StoredPassword(ProfileId, Result<Option<String>, String>),
     KeyringDone(Result<(), String>),
     PasswordUsername(String),
     PasswordInput(String),
     OtpInput(String),
     RememberPassword(bool),
     SubmitPassword,
-    LoginFinished(LoginResult),
+    LoginFinished(ProfileId, LoginResult),
     /// Time to read the traffic counters.
     TrafficTick,
-    /// Whether the tunnel answered a probe.
-    Probed(bool),
+    /// Whether a profile's tunnel answered a probe.
+    Probed(ProfileId, bool),
     Sleep(SleepUpdate),
     /// Links, addresses or routes changed.
     Network(Change),
-    /// Time for an attempt of reconnect `id`; `false` if the network did not come back.
+    /// Time for an attempt of a profile's reconnect `n`; `false` if the network did not come
+    /// back.
     Reconnect {
-        id: u64,
+        profile: ProfileId,
+        n: u64,
         network: bool,
     },
     Notified(Result<(), String>),
-    /// The SAML id was handed to openfortivpn, or could not be.
-    HandedOver(Result<(), String>),
+    /// The SAML id was handed to a profile's openfortivpn, or could not be.
+    HandedOver(ProfileId, Result<(), String>),
 }
+
+type AgentTask = Task<cosmic::Action<Message>>;
 
 impl cosmic::Application for Agent {
     type Executor = cosmic::SingleThreadExecutor;
@@ -221,13 +329,12 @@ impl cosmic::Application for Agent {
         &mut self.core
     }
 
-    fn init(core: Core, _flags: Self::Flags) -> (Self, Task<cosmic::Action<Self::Message>>) {
+    fn init(core: Core, _flags: Self::Flags) -> (Self, AgentTask) {
         let mut agent = Self {
             core,
-            status: Status::Disconnected,
             profiles: Vec::new(),
             profiles_error: None,
-            active: None,
+            connections: BTreeMap::new(),
             pending_connect: None,
             tunnel: None,
             bus: None,
@@ -236,28 +343,12 @@ impl cosmic::Application for Agent {
             configure_error: None,
             dialog: None,
             always_trust: true,
-            session_trust: None,
-            login: None,
-            browser_login: false,
-            interface: None,
-            address: None,
-            meter: Meter::default(),
-            traffic: Traffic::default(),
-            nameservers: Vec::new(),
-            watch: Watch::default(),
-            probing: false,
             sleep_lock: None,
             holding_sleep: false,
             config: None,
             auto_reconnect: false,
-            reconnect: None,
-            reconnects: 0,
-            connect_after_resume: false,
-            cert_checks: 0,
-            intermediate: None,
-            credentials: None,
-            asking_password: false,
-            password_form: PasswordForm::default(),
+            serial: 0,
+            connect_after_resume: Vec::new(),
         };
         agent.load_profiles();
         match cosmic_config::Config::new(APP_ID, CONFIG_VERSION) {
@@ -288,29 +379,33 @@ impl cosmic::Application for Agent {
             .map(|_| Message::Cancel)
     }
 
-    fn update(&mut self, message: Self::Message) -> Task<cosmic::Action<Self::Message>> {
-        let before = self.status.clone();
+    fn update(&mut self, message: Self::Message) -> AgentTask {
+        let before: Vec<(ProfileId, Status)> = self
+            .connections
+            .iter()
+            .map(|(id, c)| (id.clone(), c.status.clone()))
+            .collect();
         let task = self.handle(message);
-        let mut follow_up = Task::none();
-        if self.status != before {
-            tracing::info!(status = ?self.status, "status changed");
-            if !self.status.is_active() {
-                self.forget_tunnel();
+        let mut follow_up = Vec::new();
+        let ids: Vec<ProfileId> = self.connections.keys().cloned().collect();
+        for id in ids {
+            let old = before
+                .iter()
+                .find(|(before_id, _)| *before_id == id)
+                .map_or(Status::Disconnected, |(_, status)| status.clone());
+            if self.connections.get(&id).is_some_and(|c| c.status != old) {
+                follow_up.push(self.on_status_change(&id, &old));
             }
-            let (step, reconnect) = self.follow_reconnect(&before);
-            let notification = match step {
-                ReconnectStep::None => self.notify_failure(&before, None),
-                ReconnectStep::Pending => Task::none(),
-                ReconnectStep::GaveUp => {
-                    self.notify_failure(&before, Some(fl!("notify-reconnect-failed")))
-                }
-            };
-            follow_up = Task::batch([reconnect, notification, self.after_status_change()]);
         }
-        self.end_login_if_done();
+        if !follow_up.is_empty() {
+            follow_up.push(self.connect_pending());
+        }
+        for connection in self.connections.values_mut() {
+            connection.end_login_if_done();
+        }
         self.sync_sleep_lock();
         self.publish();
-        Task::batch([task, self.sync_dialog(), follow_up])
+        Task::batch([task, self.sync_dialog(), Task::batch(follow_up)])
     }
 
     /// The agent has no main window; this is never shown.
@@ -320,30 +415,36 @@ impl cosmic::Application for Agent {
 
     fn view_window(&self, id: Id) -> Element<'_, Self::Message> {
         match &self.dialog {
-            Some((dialog_id, Dialog::Cert(cert))) if *dialog_id == id => self.cert_dialog(id, cert),
-            Some((dialog_id, Dialog::Login)) if *dialog_id == id => self.login_dialog(id),
-            Some((dialog_id, Dialog::Password)) if *dialog_id == id => self.password_dialog(id),
+            Some((dialog_id, Dialog::Cert(profile, cert))) if *dialog_id == id => {
+                self.cert_dialog(id, profile, cert)
+            }
+            Some((dialog_id, Dialog::Login(profile))) if *dialog_id == id => {
+                self.login_dialog(id, profile)
+            }
+            Some((dialog_id, Dialog::Password(profile))) if *dialog_id == id => {
+                self.password_dialog(id, profile)
+            }
             _ => text::body("").into(),
         }
     }
 }
 
 impl Agent {
-    fn handle(&mut self, message: Message) -> Task<cosmic::Action<Message>> {
+    fn handle(&mut self, message: Message) -> AgentTask {
         match message {
             Message::Tunnel(update) => return self.on_tunnel(update),
             Message::Bus(update) => return self.on_bus(update),
             Message::Configured(result, connect_next) => {
-                tracing::info!(?result, connect_next, "configure helper finished");
+                tracing::info!(?result, ?connect_next, "configure helper finished");
                 self.configuring = false;
                 self.load_profiles();
                 match result {
-                    Ok(()) if connect_next => {
+                    Ok(()) => {
                         self.configure_error = None;
-                        let effect = self.status.connect_trusted();
-                        return self.run(effect);
+                        if let Some(id) = connect_next {
+                            return self.step(&id, Status::connect_trusted);
+                        }
                     }
-                    Ok(()) => self.configure_error = None,
                     // Empty: the user dismissed the password dialog.
                     Err(err) if err.is_empty() => self.configure_error = None,
                     Err(err) => self.configure_error = Some(err),
@@ -355,61 +456,52 @@ impl Agent {
             Message::LoginPageOpened(Ok(())) => {}
             Message::AlwaysTrust(checked) => self.always_trust = checked,
             Message::Trust => return self.trust_cert(),
-            Message::OpenLoginPage => return self.open_login_page(),
+            Message::OpenLoginPage => {
+                if let Some(id) = self.dialog_profile() {
+                    return self.open_login_page(&id);
+                }
+            }
             Message::Cancel => {
-                let effect = self.status.disconnect();
-                return self.run(effect);
+                if let Some(id) = self.dialog_profile() {
+                    return self.step(&id, Status::disconnect);
+                }
             }
             Message::Drag(id) => return window::drag(id),
-            Message::CertChecked(id, result) => {
-                // A check from an earlier, cancelled attempt says nothing about this one.
-                if id != self.cert_checks {
-                    return Task::none();
-                }
-                let result = match result {
-                    Ok(CertCheck::Trusted) => Ok(None),
-                    Ok(CertCheck::Completed { intermediate, leaf }) => {
-                        tracing::info!("certificate chain completed through AIA");
-                        self.intermediate = Some((leaf, intermediate));
-                        Ok(None)
-                    }
-                    Ok(CertCheck::Untrusted(cert)) => Ok(Some(cert)),
-                    Err(err) => {
-                        tracing::warn!(%err, "could not check the gateway certificate");
-                        Err(err)
-                    }
-                };
-                let effect = self.status.on_cert_checked(result);
-                return self.run(effect);
-            }
-            Message::StoredPassword(result) => return self.on_stored_password(result),
+            Message::CertChecked(id, n, result) => return self.on_cert_checked(&id, n, result),
+            Message::StoredPassword(id, result) => return self.on_stored_password(&id, result),
             Message::KeyringDone(Err(err)) => tracing::warn!(%err, "keyring"),
             Message::KeyringDone(Ok(())) => {}
-            Message::PasswordUsername(value) => self.password_form.username = value,
-            Message::PasswordInput(value) => self.password_form.password = value,
-            Message::OtpInput(value) => self.password_form.otp = value,
-            Message::RememberPassword(checked) => self.password_form.remember = checked,
+            Message::PasswordUsername(value) => self.edit_password(|form| form.username = value),
+            Message::PasswordInput(value) => self.edit_password(|form| form.password = value),
+            Message::OtpInput(value) => self.edit_password(|form| form.otp = value),
+            Message::RememberPassword(checked) => {
+                self.edit_password(|form| form.remember = checked)
+            }
             Message::SubmitPassword => return self.submit_password(),
-            Message::LoginFinished(result) => {
-                self.login = None;
+            Message::LoginFinished(id, result) => {
                 if let LoginResult::Failed(why) = &result {
-                    tracing::warn!(%why, "login window failed, using the system browser");
+                    tracing::warn!(%id, %why, "login window failed, using the system browser");
                 }
-                let effect = self.status.on_login(result);
-                return self.run(effect);
+                if let Some(connection) = self.connections.get_mut(&id) {
+                    connection.login = None;
+                }
+                return self.step(&id, |status| status.on_login(result));
             }
             Message::TrafficTick => return self.read_traffic(),
-            Message::Probed(alive) => return self.on_probed(alive),
+            Message::Probed(id, alive) => return self.on_probed(&id, alive),
             Message::Sleep(update) => return self.on_sleep(update),
             Message::Network(change) => return self.on_network_change(&change),
-            Message::Reconnect { id, network } => return self.attempt_reconnect(id, network),
+            Message::Reconnect {
+                profile,
+                n,
+                network,
+            } => return self.attempt_reconnect(&profile, n, network),
             Message::Notified(Err(err)) => tracing::warn!(%err, "could not show a notification"),
             Message::Notified(Ok(())) => {}
-            Message::HandedOver(Ok(())) => {}
-            Message::HandedOver(Err(why)) => {
-                tracing::warn!(%why, "could not hand the login to openfortivpn");
-                let effect = self.status.fail(Failure::Other(why));
-                return self.run(effect);
+            Message::HandedOver(_, Ok(())) => {}
+            Message::HandedOver(id, Err(why)) => {
+                tracing::warn!(%id, %why, "could not hand the login to openfortivpn");
+                return self.step(&id, |status| status.fail(Failure::Other(why)));
             }
             Message::WindowClosed(id) => {
                 if self
@@ -424,25 +516,43 @@ impl Agent {
         Task::none()
     }
 
-    fn on_tunnel(&mut self, update: tunnel::Update) -> Task<cosmic::Action<Message>> {
+    /// Applies a transition to a profile's state and carries out its effect.
+    fn step(
+        &mut self,
+        id: &ProfileId,
+        transition: impl FnOnce(&mut Status) -> Effect,
+    ) -> AgentTask {
+        let Some(connection) = self.connections.get_mut(id) else {
+            return Task::none();
+        };
+        let effect = transition(&mut connection.status);
+        self.run(id, effect)
+    }
+
+    fn on_tunnel(&mut self, update: tunnel::Update) -> AgentTask {
         match update {
             tunnel::Update::Ready(sender) => self.tunnel = Some(sender),
-            tunnel::Update::Event(event) => {
+            tunnel::Update::Event(id, event) => {
                 if let Event::Log(line) = &event {
-                    self.note_tunnel_detail(line);
+                    tracing::info!(%id, %line, "openfortivpn");
+                    if let Some(connection) = self.connections.get_mut(&id) {
+                        connection.note_tunnel_detail(line);
+                    }
                 }
-                let effect = self.status.on_event(event, Instant::now());
-                return self.run(effect);
+                let now = Instant::now();
+                return self.step(&id, |status| status.on_event(event, now));
             }
-            tunnel::Update::Ended(ended) => {
-                tracing::info!(?ended, "helper ended");
-                self.status.on_ended(&ended);
+            tunnel::Update::Ended(id, ended) => {
+                tracing::info!(%id, ?ended, "helper ended");
+                if let Some(connection) = self.connections.get_mut(&id) {
+                    connection.status.on_ended(&ended);
+                }
             }
         }
         Task::none()
     }
 
-    fn on_bus(&mut self, update: BusUpdate) -> Task<cosmic::Action<Message>> {
+    fn on_bus(&mut self, update: BusUpdate) -> AgentTask {
         match update {
             BusUpdate::Ready(sender) => {
                 tracing::info!(name = bus::NAME, "serving on the session bus");
@@ -451,19 +561,25 @@ impl Agent {
                 self.published = None;
             }
             BusUpdate::Command(AgentCommand::Connect(id)) => {
-                self.cancel_reconnect();
+                self.cancel_reconnect(&id);
                 return self.connect_profile(id);
             }
-            BusUpdate::Command(AgentCommand::Disconnect) => {
-                self.cancel_reconnect();
-                let effect = self.status.disconnect();
-                return self.run(effect);
+            BusUpdate::Command(AgentCommand::Disconnect(Some(id))) => {
+                if self.pending_connect.as_ref() == Some(&id) {
+                    self.pending_connect = None;
+                }
+                self.cancel_reconnect(&id);
+                return self.step(&id, Status::disconnect);
+            }
+            BusUpdate::Command(AgentCommand::Disconnect(None)) => {
+                self.pending_connect = None;
+                return self.disconnect_all();
             }
             BusUpdate::Command(AgentCommand::SetAutoReconnect(enabled)) => {
                 self.set_auto_reconnect(enabled);
             }
             BusUpdate::Command(AgentCommand::ForgetCert(id)) => {
-                return self.configure(vec!["forget-cert".into(), id.to_string()], false);
+                return self.configure(vec!["forget-cert".into(), id.to_string()], None);
             }
             BusUpdate::Command(AgentCommand::SaveProfile {
                 id,
@@ -471,8 +587,8 @@ impl Agent {
                 method,
                 address,
             }) => {
-                if self.active.as_ref() == Some(&id) {
-                    self.session_trust = None;
+                if let Some(connection) = self.connections.get_mut(&id) {
+                    connection.session_trust = None;
                 }
                 let args = vec![
                     "save-profile".into(),
@@ -481,14 +597,14 @@ impl Agent {
                     method.as_str().into(),
                     address,
                 ];
-                return self.configure(args, false);
+                return self.configure(args, None);
             }
             BusUpdate::Command(AgentCommand::RemoveProfile(id)) => {
                 let forget = cosmic::task::future({
                     let id = id.clone();
                     async move { Message::KeyringDone(keyring::forget(id).await) }
                 });
-                let remove = self.configure(vec!["remove-profile".into(), id.to_string()], false);
+                let remove = self.configure(vec!["remove-profile".into(), id.to_string()], None);
                 return Task::batch([remove, forget]);
             }
             BusUpdate::NameTaken => {
@@ -505,111 +621,160 @@ impl Agent {
         Task::none()
     }
 
-    /// Reads the traffic counters every [`TRAFFIC_INTERVAL`] while connected.
+    /// Reads the traffic counters every [`TRAFFIC_INTERVAL`] while a tunnel is up.
     fn traffic_ticks(&self) -> Subscription<Message> {
-        if matches!(self.status, Status::Connected { .. }) && self.interface.is_some() {
+        let any_up = self
+            .connections
+            .values()
+            .any(|c| c.is_connected() && c.interface.is_some());
+        if any_up {
             cosmic::iced::time::every(TRAFFIC_INTERVAL).map(|_| Message::TrafficTick)
         } else {
             Subscription::none()
         }
     }
 
-    /// Reads the counters for the statistics and checks whether the tunnel stalls.
-    fn read_traffic(&mut self) -> Task<cosmic::Action<Message>> {
-        let Some(interface) = &self.interface else {
-            return Task::none();
-        };
-        let counters = match Counters::read(interface) {
-            Ok(counters) => counters,
-            // The interface goes away when the tunnel drops; openfortivpn reports that.
-            Err(err) => {
-                tracing::debug!(%err, interface, "could not read the traffic counters");
-                return Task::none();
-            }
-        };
+    /// Reads every tunnel's counters for the statistics, and checks whether it stalls.
+    fn read_traffic(&mut self) -> AgentTask {
         let now = Instant::now();
-        self.traffic = self.meter.sample(now, counters);
-        match self.watch.update(now, counters) {
-            Some(stalled) if self.nameservers.is_empty() && stalled >= STALL_WITHOUT_PROBE => {
-                tracing::warn!(?stalled, "tunnel stalled, no DNS server to probe");
-                self.lose_tunnel()
+        let mut tasks = Vec::new();
+        let ids: Vec<ProfileId> = self.connections.keys().cloned().collect();
+        for id in ids {
+            let Some(connection) = self.connections.get_mut(&id) else {
+                continue;
+            };
+            let (true, Some(interface)) = (connection.is_connected(), &connection.interface) else {
+                continue;
+            };
+            let counters = match Counters::read(interface) {
+                Ok(counters) => counters,
+                // The interface goes away when the tunnel drops; openfortivpn reports that.
+                Err(err) => {
+                    tracing::debug!(%err, interface, "could not read the traffic counters");
+                    continue;
+                }
+            };
+            connection.traffic = connection.meter.sample(now, counters);
+            let no_probe = connection.nameservers.is_empty();
+            match connection.watch.update(now, counters) {
+                Some(stalled) if no_probe && stalled >= STALL_WITHOUT_PROBE => {
+                    tracing::warn!(%id, ?stalled, "tunnel stalled, no DNS server to probe");
+                    tasks.push(self.lose_tunnel(&id));
+                }
+                Some(stalled) if stalled >= STALL_BEFORE_PROBE => tasks.push(self.probe(&id)),
+                _ => {}
             }
-            Some(stalled) if stalled >= STALL_BEFORE_PROBE => self.probe(),
-            _ => Task::none(),
         }
+        Task::batch(tasks)
     }
 
-    /// Probes the tunnel when the network under it changed: an idle tunnel would otherwise
+    /// Probes the tunnels when the network under them changed: an idle tunnel would otherwise
     /// only be found dead when it is next used.
-    fn on_network_change(&mut self, change: &Change) -> Task<cosmic::Action<Message>> {
-        if !matches!(self.status, Status::Connected { .. }) {
-            return Task::none();
-        }
-        let tunnel = self.interface.as_deref().and_then(interface_index);
-        if !change.besides(tunnel) {
+    fn on_network_change(&mut self, change: &Change) -> AgentTask {
+        let tunnels: Vec<u32> = self
+            .connections
+            .values()
+            .filter_map(|c| c.interface.as_deref().and_then(interface_index))
+            .collect();
+        let connected: Vec<ProfileId> = self
+            .connections
+            .iter()
+            .filter(|(_, c)| c.is_connected())
+            .map(|(id, _)| id.clone())
+            .collect();
+        if connected.is_empty() || !change.besides(&tunnels) {
             return Task::none();
         }
         tracing::info!(?change, "network changed");
-        self.probe()
+        Task::batch(
+            connected
+                .iter()
+                .map(|id| self.probe(id))
+                .collect::<Vec<_>>(),
+        )
     }
 
-    /// Asks the VPN's DNS servers whether the tunnel still carries traffic.
-    fn probe(&mut self) -> Task<cosmic::Action<Message>> {
-        if self.probing || self.nameservers.is_empty() {
+    /// Asks a tunnel's DNS servers whether it still carries traffic.
+    fn probe(&mut self, id: &ProfileId) -> AgentTask {
+        let Some(connection) = self.connections.get_mut(id) else {
+            return Task::none();
+        };
+        if connection.probing || connection.nameservers.is_empty() {
             return Task::none();
         }
-        tracing::info!("probing the tunnel");
-        self.probing = true;
-        let servers = self.nameservers.clone();
-        cosmic::task::future(async move { Message::Probed(liveness::probe(servers).await) })
+        tracing::info!(%id, "probing the tunnel");
+        connection.probing = true;
+        let servers = connection.nameservers.clone();
+        let id = id.clone();
+        cosmic::task::future(async move { Message::Probed(id, liveness::probe(servers).await) })
     }
 
-    fn on_probed(&mut self, alive: bool) -> Task<cosmic::Action<Message>> {
-        self.probing = false;
+    fn on_probed(&mut self, id: &ProfileId, alive: bool) -> AgentTask {
+        let Some(connection) = self.connections.get_mut(id) else {
+            return Task::none();
+        };
+        connection.probing = false;
         if alive {
-            tracing::info!("tunnel answered the probe");
-            self.watch.reset();
+            tracing::info!(%id, "tunnel answered the probe");
+            connection.watch.reset();
             Task::none()
         } else {
-            tracing::warn!("tunnel did not answer the probe");
-            self.lose_tunnel()
+            tracing::warn!(%id, "tunnel did not answer the probe");
+            self.lose_tunnel(id)
         }
     }
 
     /// The tunnel is dead: stop it and report it lost.
-    fn lose_tunnel(&mut self) -> Task<cosmic::Action<Message>> {
-        if !matches!(self.status, Status::Connected { .. }) {
-            return Task::none();
-        }
-        let effect = self.status.fail(Failure::Lost);
-        self.run(effect)
+    fn lose_tunnel(&mut self, id: &ProfileId) -> AgentTask {
+        self.step(id, |status| {
+            if matches!(status, Status::Connected { .. }) {
+                status.fail(Failure::Lost)
+            } else {
+                Effect::None
+            }
+        })
     }
 
-    fn on_sleep(&mut self, update: SleepUpdate) -> Task<cosmic::Action<Message>> {
+    fn on_sleep(&mut self, update: SleepUpdate) -> AgentTask {
         match update {
             SleepUpdate::Ready(lock) => {
                 self.sleep_lock = Some(lock);
                 self.holding_sleep = false;
             }
             SleepUpdate::Suspending => {
-                tracing::info!(status = ?self.status, "system is going to sleep");
-                self.connect_after_resume = self.auto_reconnect
-                    && (matches!(self.status, Status::Connected { .. })
-                        || self.reconnect.is_some());
-                self.cancel_reconnect();
-                // The lock is released once the tunnel is down (sync_sleep_lock).
-                let effect = self.status.disconnect();
-                return self.run(effect);
+                tracing::info!("system is going to sleep");
+                self.connect_after_resume = if self.auto_reconnect {
+                    self.connections
+                        .iter()
+                        .filter(|(_, c)| c.is_connected() || c.reconnect.is_some())
+                        .map(|(id, _)| id.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let ids: Vec<ProfileId> = self.connections.keys().cloned().collect();
+                for id in &ids {
+                    self.cancel_reconnect(id);
+                }
+                self.pending_connect = None;
+                // The lock is released once the tunnels are down (sync_sleep_lock).
+                return self.disconnect_all();
             }
             SleepUpdate::Resumed => {
-                tracing::info!(status = ?self.status, "system resumed");
-                if std::mem::take(&mut self.connect_after_resume) {
-                    return self.start_reconnect();
-                }
+                tracing::info!("system resumed");
+                let mut tasks: Vec<AgentTask> = std::mem::take(&mut self.connect_after_resume)
+                    .iter()
+                    .map(|id| self.start_reconnect(id))
+                    .collect();
                 // Still up means the disconnect before sleep did not happen in time.
-                if matches!(self.status, Status::Connected { .. }) {
-                    return self.probe();
-                }
+                let still_up: Vec<ProfileId> = self
+                    .connections
+                    .iter()
+                    .filter(|(_, c)| c.is_connected())
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                tasks.extend(still_up.iter().map(|id| self.probe(id)));
+                return Task::batch(tasks);
             }
             SleepUpdate::Failed(err) => {
                 tracing::warn!(%err, "logind unavailable, sleep is not handled");
@@ -621,7 +786,7 @@ impl Agent {
     /// Holds logind's sleep inhibitor while a connection runs, so sleep waits for the
     /// disconnect.
     fn sync_sleep_lock(&mut self) {
-        let wanted = self.status.is_active();
+        let wanted = self.connections.values().any(|c| c.status.is_active());
         if wanted == self.holding_sleep {
             return;
         }
@@ -632,127 +797,178 @@ impl Agent {
         }
     }
 
-    /// Keeps the interface name and address that pppd logs.
-    fn note_tunnel_detail(&mut self, line: &str) {
-        match TunnelDetail::parse(line) {
-            Some(TunnelDetail::Interface(name)) => self.interface = Some(name),
-            Some(TunnelDetail::LocalAddress(address)) => self.address = Some(address),
-            Some(TunnelDetail::Nameservers(servers)) => self.nameservers = servers,
-            None => {}
-        }
+    fn disconnect_all(&mut self) -> AgentTask {
+        let ids: Vec<ProfileId> = self.connections.keys().cloned().collect();
+        Task::batch(
+            ids.iter()
+                .map(|id| self.step(id, Status::disconnect))
+                .collect::<Vec<_>>(),
+        )
     }
 
-    /// Clears what was known about the last tunnel.
-    fn forget_tunnel(&mut self) {
-        self.interface = None;
-        self.address = None;
-        self.meter = Meter::default();
-        self.traffic = Traffic::default();
-        self.nameservers.clear();
-        self.watch = Watch::default();
-        self.probing = false;
+    /// Follow-ups of a change of a profile's state: reconnecting, the notification, a
+    /// rejected password.
+    fn on_status_change(&mut self, id: &ProfileId, before: &Status) -> AgentTask {
+        let Some(connection) = self.connections.get_mut(id) else {
+            return Task::none();
+        };
+        tracing::info!(%id, status = ?connection.status, "status changed");
+        if !connection.status.is_active() {
+            connection.forget_tunnel();
+        }
+        let (step, reconnect) = self.follow_reconnect(id, before);
+        let notification = match step {
+            ReconnectStep::None => self.notify_failure(id, before, None),
+            ReconnectStep::Pending => Task::none(),
+            ReconnectStep::GaveUp => {
+                self.notify_failure(id, before, Some(fl!("notify-reconnect-failed")))
+            }
+        };
+        Task::batch([reconnect, notification, self.forget_rejected_password(id)])
+    }
+
+    /// A rejected password must not be used again.
+    fn forget_rejected_password(&self, id: &ProfileId) -> AgentTask {
+        let rejected = self
+            .connections
+            .get(id)
+            .is_some_and(|c| c.status == Status::Failed(Failure::AuthFailed));
+        if !rejected || self.profile(id).map(|p| p.method) != Some(LoginMethod::Password) {
+            return Task::none();
+        }
+        tracing::info!(%id, "login rejected, forgetting the stored password");
+        let id = id.clone();
+        cosmic::task::future(async move { Message::KeyringDone(keyring::forget(id).await) })
     }
 
     /// Decides what a status change means for reconnecting, and starts or continues it.
-    fn follow_reconnect(
-        &mut self,
-        before: &Status,
-    ) -> (ReconnectStep, Task<cosmic::Action<Message>>) {
+    fn follow_reconnect(&mut self, id: &ProfileId, before: &Status) -> (ReconnectStep, AgentTask) {
+        let auto_reconnect = self.auto_reconnect;
+        let Some(connection) = self.connections.get_mut(id) else {
+            return (ReconnectStep::None, Task::none());
+        };
         let was_connected = matches!(before, Status::Connected { .. });
-        match &self.status {
+        match &connection.status {
             Status::Connected { .. } => {
-                if self.reconnect.take().is_some() {
-                    tracing::info!("reconnected");
+                if connection.reconnect.take().is_some() {
+                    tracing::info!(%id, "reconnected");
                 }
                 (ReconnectStep::None, Task::none())
             }
-            Status::Failed(Failure::Lost | Failure::Stopped)
-                if was_connected && self.auto_reconnect =>
-            {
-                (ReconnectStep::Pending, self.start_reconnect())
+            Status::Failed(Failure::Lost | Failure::Stopped) if was_connected && auto_reconnect => {
+                (ReconnectStep::Pending, self.start_reconnect(id))
             }
-            Status::Failed(_) if self.reconnect.is_some() => match self.schedule_reconnect() {
-                Some(task) => (ReconnectStep::Pending, task),
-                None => (ReconnectStep::GaveUp, Task::none()),
-            },
+            Status::Failed(_) if connection.reconnect.is_some() => {
+                match self.schedule_reconnect(id) {
+                    Some(task) => (ReconnectStep::Pending, task),
+                    None => (ReconnectStep::GaveUp, Task::none()),
+                }
+            }
             // The user cancelled the attempt, or must decide about the certificate.
             Status::Disconnected | Status::CertUntrusted(_) => {
-                self.cancel_reconnect();
+                self.cancel_reconnect(id);
                 (ReconnectStep::None, Task::none())
             }
             _ => (ReconnectStep::None, Task::none()),
         }
     }
 
-    fn start_reconnect(&mut self) -> Task<cosmic::Action<Message>> {
-        self.reconnects += 1;
-        tracing::info!("reconnecting");
-        self.reconnect = Some(Reconnect::new(self.reconnects));
-        self.schedule_reconnect().unwrap_or_else(Task::none)
+    fn start_reconnect(&mut self, id: &ProfileId) -> AgentTask {
+        self.serial += 1;
+        let serial = self.serial;
+        let connection = self
+            .connections
+            .entry(id.clone())
+            .or_insert_with(Connection::new);
+        tracing::info!(%id, "reconnecting");
+        connection.reconnect = Some(Reconnect::new(serial));
+        self.schedule_reconnect(id).unwrap_or_else(Task::none)
     }
 
     /// Schedules the next attempt; `None` (and the reconnect ended) once all are used up.
-    fn schedule_reconnect(&mut self) -> Option<Task<cosmic::Action<Message>>> {
-        let reconnect = self.reconnect.as_mut()?;
+    fn schedule_reconnect(&mut self, id: &ProfileId) -> Option<AgentTask> {
+        let connection = self.connections.get_mut(id)?;
+        let reconnect = connection.reconnect.as_mut()?;
         let Some(delay) = reconnect.next_delay() else {
-            tracing::warn!("giving up reconnecting");
-            self.reconnect = None;
+            tracing::warn!(%id, "giving up reconnecting");
+            connection.reconnect = None;
             return None;
         };
-        let id = reconnect.id;
+        let (profile, n) = (id.clone(), reconnect.id);
         Some(cosmic::task::future(async move {
             Message::Reconnect {
-                id,
+                profile,
+                n,
                 network: reconnect::wait(delay).await,
             }
         }))
     }
 
-    fn attempt_reconnect(&mut self, id: u64, network: bool) -> Task<cosmic::Action<Message>> {
-        if self.reconnect.as_ref().map(|r| r.id) != Some(id) {
+    fn attempt_reconnect(&mut self, id: &ProfileId, n: u64, network: bool) -> AgentTask {
+        let current = self
+            .connections
+            .get(id)
+            .and_then(|c| c.reconnect.as_ref())
+            .map(|r| r.id);
+        if current != Some(n) {
             return Task::none();
         }
         if !network {
-            tracing::info!("network did not come back");
-            return self.schedule_reconnect().unwrap_or_else(|| {
+            tracing::info!(%id, "network did not come back");
+            return self.schedule_reconnect(id).unwrap_or_else(|| {
                 // The status stays as it is, so report giving up here.
-                self.notify_failure(&self.status.clone(), Some(fl!("notify-reconnect-failed")))
+                let status = self
+                    .connections
+                    .get(id)
+                    .map_or(Status::Disconnected, |c| c.status.clone());
+                self.notify_failure(id, &status, Some(fl!("notify-reconnect-failed")))
             });
         }
-        let effect = self.status.connect();
-        self.run(effect)
+        self.connect_profile(id.clone())
     }
 
-    fn cancel_reconnect(&mut self) {
-        if self.reconnect.take().is_some() {
-            tracing::info!("reconnect cancelled");
+    fn cancel_reconnect(&mut self, id: &ProfileId) {
+        if let Some(connection) = self.connections.get_mut(id)
+            && connection.reconnect.take().is_some()
+        {
+            tracing::info!(%id, "reconnect cancelled");
         }
     }
 
     fn set_auto_reconnect(&mut self, enabled: bool) {
         self.auto_reconnect = enabled;
         if !enabled {
-            self.cancel_reconnect();
+            let ids: Vec<ProfileId> = self.connections.keys().cloned().collect();
+            for id in &ids {
+                self.cancel_reconnect(id);
+            }
         }
+        self.save_setting(AUTO_RECONNECT, enabled);
+    }
+
+    fn save_setting(&self, key: &str, value: bool) {
         if let Some(config) = &self.config
-            && let Err(err) = config.set(AUTO_RECONNECT, enabled)
+            && let Err(err) = config.set(key, value)
         {
             tracing::warn!(%err, "could not save the settings");
         }
     }
 
-    /// Notifies when the connection fails, since the popover is usually closed then. A
+    /// Notifies when a connection fails, since the popover is usually closed then. A
     /// disconnect the user asked for ends in `Disconnected`, not `Failed`. `summary` replaces
     /// the usual title.
     fn notify_failure(
         &self,
+        id: &ProfileId,
         before: &Status,
         summary: Option<String>,
-    ) -> Task<cosmic::Action<Message>> {
-        let Status::Failed(_) = &self.status else {
+    ) -> AgentTask {
+        let Some(connection) = self.connections.get(id) else {
             return Task::none();
         };
-        let snapshot = Snapshot::new(&self.status);
+        let Status::Failed(_) = &connection.status else {
+            return Task::none();
+        };
         let summary = summary.unwrap_or_else(|| {
             if matches!(before, Status::Connected { .. }) {
                 fl!("notify-disconnected")
@@ -760,73 +976,76 @@ impl Agent {
                 fl!("notify-failed")
             }
         });
+        let name = self
+            .profile(id)
+            .map_or_else(|| id.to_string(), |p| p.name.clone());
         let notification = Notification {
-            summary,
-            body: crate::applet::failure_text(&snapshot),
+            summary: format!("{name}: {summary}"),
+            body: crate::applet::failure_text(&connection.info(id)),
         };
         cosmic::task::future(
             async move { Message::Notified(notify::show(notification, APP_ID).await) },
         )
     }
 
-    /// Stops the login window once the login is no longer wanted (cancelled from an applet),
-    /// and ends the browser fallback once openfortivpn no longer waits for the login.
-    fn end_login_if_done(&mut self) {
-        if self.status != Status::LoggingIn
-            && let Some(login) = self.login.take()
-        {
-            login.abort();
-        }
-        if self.status != Status::WaitingForLogin {
-            self.browser_login = false;
-        }
-        if self.status != Status::LoggingIn {
-            self.asking_password = false;
-        }
-    }
-
-    /// Carries out what a state transition asks for.
-    fn run(&mut self, effect: Effect) -> Task<cosmic::Action<Message>> {
+    /// Carries out what a profile's state transition asks for.
+    fn run(&mut self, id: &ProfileId, effect: Effect) -> AgentTask {
         match effect {
             Effect::None => Task::none(),
-            Effect::Send(command) => {
-                let sent = self
-                    .tunnel
-                    .as_ref()
-                    .is_some_and(|tunnel| tunnel.send(command).is_ok());
-                if !sent {
-                    tracing::error!("tunnel task is not running");
-                    self.status =
-                        Status::Failed(Failure::Other("tunnel task is not running".into()));
-                }
-                Task::none()
-            }
-            Effect::Login => match self.active_profile().map(|p| p.method) {
-                Some(LoginMethod::Password) => self.password_login(),
-                _ => self.run_login(),
+            Effect::StopHelper => self.send(TunnelCommand::Disconnect(id.clone()), id),
+            Effect::Login => match self.profile(id).map(|p| p.method) {
+                Some(LoginMethod::Password) => self.password_login(id),
+                _ => self.run_login(id),
             },
-            Effect::StartHelper => self.start_helper(),
-            Effect::DeliverSamlId(id) => {
-                cosmic::task::future(async move { Message::HandedOver(login::hand_over(id).await) })
+            Effect::StartHelper => self.start_helper(id),
+            Effect::DeliverSamlId(saml_id) => {
+                let id = id.clone();
+                cosmic::task::future(async move {
+                    Message::HandedOver(id, login::hand_over(saml_id).await)
+                })
             }
             Effect::OpenLoginPage => {
-                self.browser_login = true;
-                self.open_login_page()
+                if let Some(connection) = self.connections.get_mut(id) {
+                    connection.browser_login = true;
+                }
+                self.open_login_page(id)
             }
-            Effect::CheckCert => self.check_cert(),
+            Effect::CheckCert => self.check_cert(id),
         }
     }
 
-    /// Checks the gateway certificate on a blocking thread, for at most
+    /// Sends a command to the tunnel task; without it, the connection fails.
+    fn send(&mut self, command: TunnelCommand, id: &ProfileId) -> AgentTask {
+        let sent = self
+            .tunnel
+            .as_ref()
+            .is_some_and(|tunnel| tunnel.send(command).is_ok());
+        if !sent {
+            tracing::error!("tunnel task is not running");
+            if let Some(connection) = self.connections.get_mut(id) {
+                connection.status =
+                    Status::Failed(Failure::Other("tunnel task is not running".into()));
+            }
+        }
+        Task::none()
+    }
+
+    /// Checks a profile's gateway certificate on a blocking thread, for at most
     /// [`CERT_CHECK_TIMEOUT`].
-    fn check_cert(&mut self) -> Task<cosmic::Action<Message>> {
-        self.cert_checks += 1;
-        self.intermediate = None;
-        self.credentials = None;
-        let id = self.cert_checks;
-        let Some(gateway) = self.active_profile().map(|p| p.gateway.clone()) else {
+    fn check_cert(&mut self, id: &ProfileId) -> AgentTask {
+        self.serial += 1;
+        let n = self.serial;
+        let gateway = self.profile(id).map(|p| p.gateway.clone());
+        let Some(connection) = self.connections.get_mut(id) else {
+            return Task::none();
+        };
+        connection.cert_check = n;
+        connection.intermediate = None;
+        connection.credentials = None;
+        let id = id.clone();
+        let Some(gateway) = gateway else {
             // No gateway: let the helper report it.
-            return cosmic::task::message(Message::CertChecked(id, Ok(CertCheck::Trusted)));
+            return cosmic::task::message(Message::CertChecked(id, n, Ok(CertCheck::Trusted)));
         };
         cosmic::task::future(async move {
             let check = tokio::task::spawn_blocking(move || certcheck::check(&gateway));
@@ -835,12 +1054,41 @@ impl Agent {
                 Ok(joined) => joined.unwrap_or_else(|err| Err(err.to_string())),
                 Err(_) => Err("no answer within 15 seconds".into()),
             };
-            Message::CertChecked(id, result)
+            Message::CertChecked(id, n, result)
         })
     }
 
-    fn open_login_page(&self) -> Task<cosmic::Action<Message>> {
-        match self.active_profile() {
+    fn on_cert_checked(
+        &mut self,
+        id: &ProfileId,
+        n: u64,
+        result: Result<CertCheck, String>,
+    ) -> AgentTask {
+        let Some(connection) = self.connections.get_mut(id) else {
+            return Task::none();
+        };
+        // A check from an earlier, cancelled attempt says nothing about this one.
+        if n != connection.cert_check {
+            return Task::none();
+        }
+        let result = match result {
+            Ok(CertCheck::Trusted) => Ok(None),
+            Ok(CertCheck::Completed { intermediate, leaf }) => {
+                tracing::info!(%id, "certificate chain completed through AIA");
+                connection.intermediate = Some((leaf, intermediate));
+                Ok(None)
+            }
+            Ok(CertCheck::Untrusted(cert)) => Ok(Some(cert)),
+            Err(err) => {
+                tracing::warn!(%id, %err, "could not check the gateway certificate");
+                Err(err)
+            }
+        };
+        self.step(id, |status| status.on_cert_checked(result))
+    }
+
+    fn open_login_page(&self, id: &ProfileId) -> AgentTask {
+        match self.profile(id) {
             Some(profile) => {
                 let url = profile.gateway.saml_login_url();
                 cosmic::task::future(async move { Message::LoginPageOpened(open_url(&url).await) })
@@ -850,11 +1098,8 @@ impl Agent {
     }
 
     /// Trusts the certificate in the dialog, always or for this connection, then connects.
-    fn trust_cert(&mut self) -> Task<cosmic::Action<Message>> {
-        let Status::CertUntrusted(cert) = &self.status else {
-            return Task::none();
-        };
-        let Some(profile) = self.active.clone() else {
+    fn trust_cert(&mut self) -> AgentTask {
+        let Some((_, Dialog::Cert(id, cert))) = self.dialog.clone() else {
             return Task::none();
         };
         let command = if self.always_trust {
@@ -862,35 +1107,52 @@ impl Agent {
         } else {
             "trust-cert-once"
         };
-        let args = vec![command.into(), profile.to_string(), cert.digest.to_string()];
-        self.session_trust = Some(cert.digest.clone());
-        self.configure(args, true)
+        let args = vec![command.into(), id.to_string(), cert.digest.to_string()];
+        if let Some(connection) = self.connections.get_mut(&id) {
+            connection.session_trust = Some(cert.digest.clone());
+        }
+        self.configure(args, Some(id))
     }
 
     /// Runs the login window, before openfortivpn starts. Aborting the task kills it
     /// (`kill_on_drop`).
-    fn run_login(&mut self) -> Task<cosmic::Action<Message>> {
-        let Some(profile) = self.active_profile() else {
+    fn run_login(&mut self, id: &ProfileId) -> AgentTask {
+        let profile = self.profile(id).cloned();
+        let Some(connection) = self.connections.get_mut(id) else {
+            return Task::none();
+        };
+        let Some(profile) = profile else {
             let why = "no profile".to_owned();
-            return cosmic::task::message(Message::LoginFinished(LoginResult::Failed(why)));
+            return cosmic::task::message(Message::LoginFinished(
+                id.clone(),
+                LoginResult::Failed(why),
+            ));
         };
         // The window needs the same exception as openfortivpn for a gateway certificate that
         // only validates with the fetched intermediate, or not at all.
-        let trusted = self
+        let trusted = connection
             .session_trust
             .clone()
             .or_else(|| profile.gateway.trusted_cert.clone())
-            .or_else(|| self.intermediate.as_ref().map(|(leaf, _)| leaf.clone()));
+            .or_else(|| {
+                connection
+                    .intermediate
+                    .as_ref()
+                    .map(|(leaf, _)| leaf.clone())
+            });
         let login = login::Login {
             url: profile.gateway.saml_login_url(),
             host: profile.gateway.host.clone(),
             profile: profile.id.clone(),
             trusted,
         };
+        let id = id.clone();
         let (task, handle) =
-            cosmic::task::future(async move { Message::LoginFinished(login::run(login).await) })
-                .abortable();
-        self.login = Some(handle);
+            cosmic::task::future(
+                async move { Message::LoginFinished(id, login::run(login).await) },
+            )
+            .abortable();
+        connection.login = Some(handle);
         task
     }
 
@@ -902,147 +1164,184 @@ impl Agent {
         }
         self.profiles = profiles;
         self.profiles_error = (!errors.is_empty()).then(|| errors.join("\n"));
-        // A removed active profile cannot be connected again.
-        if let Some(active) = &self.active
-            && !self.profiles.iter().any(|p| &p.id == active)
-            && !self.status.is_active()
-        {
-            self.active = None;
-        }
+        // A removed profile's connection goes once it is down.
+        let profiles = &self.profiles;
+        self.connections
+            .retain(|id, c| c.status.is_busy() || profiles.iter().any(|p| &p.id == id));
     }
 
-    fn active_profile(&self) -> Option<&Profile> {
-        let active = self.active.as_ref()?;
-        self.profiles.iter().find(|p| &p.id == active)
+    fn profile(&self, id: &ProfileId) -> Option<&Profile> {
+        self.profiles.iter().find(|p| &p.id == id)
     }
 
-    fn active_host(&self) -> String {
-        self.active_profile()
+    fn host(&self, id: &ProfileId) -> String {
+        self.profile(id)
             .map(|p| p.gateway.host.clone())
             .unwrap_or_default()
     }
 
-    /// Connects `id`. Another profile's connection is taken down first.
-    fn connect_profile(&mut self, id: ProfileId) -> Task<cosmic::Action<Message>> {
-        if !self.profiles.iter().any(|p| p.id == id) {
+    /// Connects `id`. The other profiles go down first, including a failure or question shown
+    /// for them and a reconnect under way.
+    fn connect_profile(&mut self, id: ProfileId) -> AgentTask {
+        if self.profile(&id).is_none() {
             tracing::warn!(%id, "no such profile");
             return Task::none();
         }
-        let busy =
-            self.status.is_active() || matches!(self.status, Status::Checking | Status::LoggingIn);
-        if busy {
-            if self.active.as_ref() == Some(&id) {
-                return Task::none();
-            }
+        if self
+            .connections
+            .get(&id)
+            .is_some_and(|c| c.status.is_busy())
+        {
+            return Task::none();
+        }
+        let others_busy = self
+            .connections
+            .iter()
+            .any(|(other, c)| *other != id && c.status.is_busy());
+        let others: Vec<ProfileId> = self
+            .connections
+            .keys()
+            .filter(|other| **other != id)
+            .cloned()
+            .collect();
+        let mut tasks = Vec::new();
+        for other in &others {
+            self.cancel_reconnect(other);
+            tasks.push(self.step(other, Status::disconnect));
+        }
+        if others_busy {
             tracing::info!(%id, "switching profiles");
             self.pending_connect = Some(id);
-            let effect = self.status.disconnect();
-            return self.run(effect);
-        }
-        if self.active.as_ref() != Some(&id) {
-            // A certificate trusted once belonged to the other profile.
-            self.session_trust = None;
-            self.active = Some(id);
-        }
-        let effect = self.status.connect();
-        self.run(effect)
-    }
-
-    /// Follow-ups of a status change: a profile switch waiting for the disconnect, and a
-    /// rejected password that must not be used again.
-    fn after_status_change(&mut self) -> Task<cosmic::Action<Message>> {
-        let mut tasks = Vec::new();
-        if matches!(self.status, Status::Failed(Failure::AuthFailed))
-            && let Some(profile) = self.active_profile()
-            && profile.method == LoginMethod::Password
-        {
-            tracing::info!("login rejected, forgetting the stored password");
-            let id = profile.id.clone();
-            tasks.push(cosmic::task::future(async move {
-                Message::KeyringDone(keyring::forget(id).await)
-            }));
-        }
-        let idle = !self.status.is_active()
-            && !matches!(self.status, Status::Checking | Status::LoggingIn);
-        if idle && let Some(id) = self.pending_connect.take() {
-            tasks.push(self.connect_profile(id));
+        } else {
+            tasks.push(self.start(&id));
         }
         Task::batch(tasks)
     }
 
-    /// Starts the helper for the active profile with this attempt's login.
-    fn start_helper(&mut self) -> Task<cosmic::Action<Message>> {
-        let Some(profile) = self.active.clone() else {
+    /// Starts a profile's connection: the certificate check first.
+    fn start(&mut self, id: &ProfileId) -> AgentTask {
+        let connection = self
+            .connections
+            .entry(id.clone())
+            .or_insert_with(Connection::new);
+        connection.started = Instant::now();
+        self.step(id, Status::connect)
+    }
+
+    /// Connects the profile waiting for a switch, once nothing else is under way.
+    fn connect_pending(&mut self) -> AgentTask {
+        let idle = !self.connections.values().any(|c| c.status.is_busy());
+        match self.pending_connect.take() {
+            Some(id) if idle => self.connect_profile(id),
+            pending => {
+                self.pending_connect = pending;
+                Task::none()
+            }
+        }
+    }
+
+    /// Starts the helper for a profile with this attempt's login.
+    fn start_helper(&mut self, id: &ProfileId) -> AgentTask {
+        let Some(connection) = self.connections.get_mut(id) else {
             return Task::none();
         };
-        let login = match self.credentials.take() {
+        let login = match connection.credentials.take() {
             Some(credentials) => Login::Password(credentials),
             None => Login::Saml,
         };
         let request = Request {
-            profile,
+            profile: id.clone(),
             login,
-            intermediate: self.intermediate.as_ref().map(|(_, der)| der.clone()),
+            intermediate: connection.intermediate.as_ref().map(|(_, der)| der.clone()),
         };
-        self.run(Effect::Send(TunnelCommand::Connect(request)))
+        self.send(TunnelCommand::Connect(request), id)
     }
 
     /// Logs in a password profile: with the stored password if there is one and no one-time
     /// code was needed last time, otherwise through the password dialog.
-    fn password_login(&mut self) -> Task<cosmic::Action<Message>> {
-        let Some(id) = self.active.clone() else {
+    fn password_login(&mut self, id: &ProfileId) -> AgentTask {
+        let username = self.user_setting(id, "username").unwrap_or_default();
+        let uses_otp = self.user_setting(id, "otp").is_some_and(|v| v == "true");
+        let Some(connection) = self.connections.get_mut(id) else {
             return Task::none();
         };
-        let username = self.user_setting(&id, "username").unwrap_or_default();
-        let uses_otp = self.user_setting(&id, "otp").is_some_and(|v| v == "true");
-        self.password_form = PasswordForm {
+        connection.password_form = PasswordForm {
             username: username.clone(),
             remember: true,
             ..PasswordForm::default()
         };
         if username.is_empty() || uses_otp {
-            self.asking_password = true;
+            connection.asking_password = true;
             return Task::none();
         }
-        cosmic::task::future(
-            async move { Message::StoredPassword(keyring::load(id, username).await) },
-        )
+        let id = id.clone();
+        cosmic::task::future(async move {
+            let result = keyring::load(id.clone(), username).await;
+            Message::StoredPassword(id, result)
+        })
     }
 
     fn on_stored_password(
         &mut self,
+        id: &ProfileId,
         result: Result<Option<String>, String>,
-    ) -> Task<cosmic::Action<Message>> {
-        if self.status != Status::LoggingIn {
+    ) -> AgentTask {
+        let Some(connection) = self.connections.get_mut(id) else {
+            return Task::none();
+        };
+        if connection.status != Status::LoggingIn {
             return Task::none();
         }
         match result {
             Ok(Some(password)) => {
                 let credentials = Credentials {
-                    username: self.password_form.username.clone(),
+                    username: connection.password_form.username.clone(),
                     password,
                     otp: None,
                 };
                 if credentials.check().is_ok() {
-                    self.credentials = Some(credentials);
-                    let effect = self.status.on_login(LoginResult::Password);
-                    return self.run(effect);
+                    connection.credentials = Some(credentials);
+                    return self.step(id, |status| status.on_login(LoginResult::Password));
                 }
             }
             Ok(None) => {}
-            Err(err) => tracing::warn!(%err, "could not read the keyring"),
+            Err(err) => tracing::warn!(%id, %err, "could not read the keyring"),
         }
-        self.asking_password = true;
+        connection.asking_password = true;
         Task::none()
     }
 
+    /// The profile of the dialog shown, if any.
+    fn dialog_profile(&self) -> Option<ProfileId> {
+        self.dialog
+            .as_ref()
+            .map(|(_, dialog)| dialog.profile().clone())
+    }
+
+    /// Changes the password form of the dialog shown.
+    fn edit_password(&mut self, change: impl FnOnce(&mut PasswordForm)) {
+        if let Some((_, Dialog::Password(id))) = &self.dialog
+            && let Some(connection) = self.connections.get_mut(id)
+        {
+            change(&mut connection.password_form);
+        }
+    }
+
     /// Takes the credentials from the dialog, remembers what was asked for, and logs in.
-    fn submit_password(&mut self) -> Task<cosmic::Action<Message>> {
-        let (Some(profile), Status::LoggingIn) = (self.active_profile().cloned(), &self.status)
-        else {
+    fn submit_password(&mut self) -> AgentTask {
+        let Some((_, Dialog::Password(id))) = self.dialog.clone() else {
             return Task::none();
         };
-        let form = &self.password_form;
+        let Some(profile) = self.profile(&id).cloned() else {
+            return Task::none();
+        };
+        let Some(connection) = self.connections.get_mut(&id) else {
+            return Task::none();
+        };
+        if connection.status != Status::LoggingIn {
+            return Task::none();
+        }
+        let form = &connection.password_form;
         let otp = form.otp.trim();
         let credentials = Credentials {
             username: form.username.trim().to_owned(),
@@ -1050,31 +1349,34 @@ impl Agent {
             otp: (!otp.is_empty()).then(|| otp.to_owned()),
         };
         if credentials.check().is_err() {
-            self.password_form.error = Some(fl!("password-invalid"));
+            connection.password_form.error = Some(fl!("password-invalid"));
             return Task::none();
         }
-        self.set_user_setting(&profile.id, "username", &credentials.username);
+        let remember = form.remember;
+        connection.password_form = PasswordForm::default();
+        connection.asking_password = false;
+        connection.credentials = Some(credentials.clone());
+        self.set_user_setting(&id, "username", &credentials.username);
         let otp_used = if credentials.otp.is_some() {
             "true"
         } else {
             "false"
         };
-        self.set_user_setting(&profile.id, "otp", otp_used);
-        let keyring_task = if form.remember {
-            let (id, name) = (profile.id.clone(), profile.name.clone());
-            let (user, password) = (credentials.username.clone(), credentials.password.clone());
+        self.set_user_setting(&id, "otp", otp_used);
+        let keyring_task = if remember {
+            let (keyring_id, name) = (id.clone(), profile.name.clone());
+            let (user, password) = (credentials.username, credentials.password);
             cosmic::task::future(async move {
-                Message::KeyringDone(keyring::store(id, name, user, password).await)
+                Message::KeyringDone(keyring::store(keyring_id, name, user, password).await)
             })
         } else {
-            let id = profile.id.clone();
-            cosmic::task::future(async move { Message::KeyringDone(keyring::forget(id).await) })
+            let keyring_id = id.clone();
+            cosmic::task::future(
+                async move { Message::KeyringDone(keyring::forget(keyring_id).await) },
+            )
         };
-        self.password_form = PasswordForm::default();
-        self.asking_password = false;
-        self.credentials = Some(credentials);
-        let effect = self.status.on_login(LoginResult::Password);
-        Task::batch([keyring_task, self.run(effect)])
+        let login = self.step(&id, |status| status.on_login(LoginResult::Password));
+        Task::batch([keyring_task, login])
     }
 
     /// A per-user, per-profile setting (cosmic-config key `<name>-<profile>`).
@@ -1091,11 +1393,7 @@ impl Agent {
     }
 
     /// Runs the configure helper through pkexec, which asks for the admin password.
-    fn configure(
-        &mut self,
-        args: Vec<String>,
-        connect_next: bool,
-    ) -> Task<cosmic::Action<Message>> {
+    fn configure(&mut self, args: Vec<String>, connect_next: Option<ProfileId>) -> AgentTask {
         self.configuring = true;
         self.configure_error = None;
         cosmic::task::future(async move {
@@ -1105,15 +1403,12 @@ impl Agent {
 
     /// Sends the current state to the bus if it changed.
     fn publish(&mut self) {
-        let snapshot = Snapshot::new(&self.status)
-            .with_profiles(
-                &self.profiles,
-                self.profiles_error.as_deref(),
-                self.active.as_ref(),
-            )
+        let mut connections: Vec<(&ProfileId, &Connection)> = self.connections.iter().collect();
+        connections.sort_by_key(|(_, c)| std::cmp::Reverse(c.started));
+        let snapshot = Snapshot::new(connections.iter().map(|(id, c)| c.info(id)).collect())
+            .with_profiles(&self.profiles, self.profiles_error.as_deref())
             .with_configure(self.configuring, self.configure_error.as_deref())
-            .with_tunnel(self.address.as_deref(), self.traffic)
-            .with_reconnect(self.reconnect.is_some(), self.auto_reconnect);
+            .with_settings(self.auto_reconnect);
         if self.published.as_ref() == Some(&snapshot) {
             return;
         }
@@ -1124,15 +1419,26 @@ impl Agent {
         }
     }
 
+    /// The dialog to show: the one shown while it is still needed, otherwise the one of the
+    /// connection started first.
+    fn wanted_dialog(&self) -> Option<Dialog> {
+        let mut candidates: Vec<(Instant, Dialog)> = self
+            .connections
+            .iter()
+            .filter_map(|(id, c)| c.wanted_dialog(id).map(|dialog| (c.started, dialog)))
+            .collect();
+        if let Some((_, shown)) = &self.dialog
+            && candidates.iter().any(|(_, dialog)| dialog == shown)
+        {
+            return Some(shown.clone());
+        }
+        candidates.sort_by_key(|(started, _)| *started);
+        candidates.into_iter().next().map(|(_, dialog)| dialog)
+    }
+
     /// Opens, swaps or closes the dialog window to match the state.
-    fn sync_dialog(&mut self) -> Task<cosmic::Action<Message>> {
-        let wanted = match &self.status {
-            Status::CertUntrusted(cert) => Some(Dialog::Cert(cert.clone())),
-            // The login window speaks for itself; the dialog only points at the browser.
-            Status::WaitingForLogin if self.browser_login => Some(Dialog::Login),
-            Status::LoggingIn if self.asking_password => Some(Dialog::Password),
-            _ => None,
-        };
+    fn sync_dialog(&mut self) -> AgentTask {
+        let wanted = self.wanted_dialog();
         if self.dialog.as_ref().map(|(_, dialog)| dialog) == wanted.as_ref() {
             return Task::none();
         }
@@ -1143,13 +1449,13 @@ impl Agent {
         let Some(dialog) = wanted else {
             return close;
         };
-        if matches!(dialog, Dialog::Cert(_)) {
+        if matches!(dialog, Dialog::Cert(..)) {
             self.always_trust = true;
         }
         let (title, size) = match &dialog {
-            Dialog::Cert(_) => (fl!("cert-untrusted-title"), CERT_DIALOG_SIZE),
-            Dialog::Login => (fl!("login-dialog-title"), LOGIN_DIALOG_SIZE),
-            Dialog::Password => (fl!("password-dialog-title"), PASSWORD_DIALOG_SIZE),
+            Dialog::Cert(..) => (fl!("cert-untrusted-title"), CERT_DIALOG_SIZE),
+            Dialog::Login(_) => (fl!("login-dialog-title"), LOGIN_DIALOG_SIZE),
+            Dialog::Password(_) => (fl!("password-dialog-title"), PASSWORD_DIALOG_SIZE),
         };
         let settings = window::Settings {
             size,
@@ -1181,9 +1487,14 @@ impl Agent {
     }
 
     /// Asks whether to trust a certificate that does not validate.
-    fn cert_dialog(&self, id: Id, cert: &UntrustedCert) -> Element<'_, Message> {
+    fn cert_dialog(
+        &self,
+        id: Id,
+        profile: &ProfileId,
+        cert: &UntrustedCert,
+    ) -> Element<'_, Message> {
         let spacing = theme::active().cosmic().spacing;
-        let host = self.active_host();
+        let host = self.host(profile);
         let field =
             |label: String, value: String| column![text::caption_heading(label), text::body(value)];
         let mut details = column![
@@ -1219,8 +1530,8 @@ impl Agent {
     }
 
     /// Tells the user to log in in the browser; closes itself once the login arrived.
-    fn login_dialog(&self, id: Id) -> Element<'_, Message> {
-        let host = self.active_host();
+    fn login_dialog(&self, id: Id, profile: &ProfileId) -> Element<'_, Message> {
+        let host = self.host(profile);
         dialog_layout(
             id,
             "network-vpn-acquiring-symbolic",
@@ -1236,15 +1547,16 @@ impl Agent {
             ],
         )
     }
-}
 
-impl Agent {
     /// Asks for the password (and one-time code) of a password profile.
-    fn password_dialog(&self, id: Id) -> Element<'_, Message> {
+    fn password_dialog(&self, id: Id, profile: &ProfileId) -> Element<'_, Message> {
         let spacing = theme::active().cosmic().spacing;
-        let form = &self.password_form;
+        let Some(connection) = self.connections.get(profile) else {
+            return text::body("").into();
+        };
+        let form = &connection.password_form;
         let name = self
-            .active_profile()
+            .profile(profile)
             .map(|p| p.name.clone())
             .unwrap_or_default();
         let mut fields = column![

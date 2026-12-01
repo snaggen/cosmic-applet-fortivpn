@@ -54,9 +54,9 @@ pub struct Change {
 }
 
 impl Change {
-    /// Whether anything changed besides the interface `ignored` (the tunnel's own).
-    pub fn besides(&self, ignored: Option<u32>) -> bool {
-        self.unknown || self.interfaces.iter().any(|index| Some(*index) != ignored)
+    /// Whether anything changed besides the interfaces `ignored` (the tunnels' own).
+    pub fn besides(&self, ignored: &[u32]) -> bool {
+        self.unknown || self.interfaces.iter().any(|index| !ignored.contains(index))
     }
 }
 
@@ -257,18 +257,20 @@ mod tests {
             interfaces: [5].into(),
             unknown: false,
         };
-        assert!(!tunnel_only.besides(Some(5)));
-        assert!(tunnel_only.besides(None));
+        assert!(!tunnel_only.besides(&[5]));
+        assert!(!tunnel_only.besides(&[4, 5]));
+        assert!(tunnel_only.besides(&[]));
         let more = Change {
             interfaces: [2, 5].into(),
             unknown: false,
         };
-        assert!(more.besides(Some(5)));
+        assert!(more.besides(&[5]));
+        assert!(!more.besides(&[5, 2]));
         let unknown = Change {
             interfaces: [5].into(),
             unknown: true,
         };
-        assert!(unknown.besides(Some(5)));
+        assert!(unknown.besides(&[5]));
     }
 
     #[test]
