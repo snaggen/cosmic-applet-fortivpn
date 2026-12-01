@@ -34,6 +34,15 @@ pub const CONFIGURE_NAME: &str = "cosmic-applet-fortivpn-configure";
 /// Runtime directory of the root helpers (mode 0700). Only root can write `/run`.
 pub const RUN_DIR: &str = "/run/cosmic-applet-fortivpn";
 
-/// A certificate digest trusted for the next connection only, written by
+/// A certificate digest trusted for the next connection of `profile` only, written by
 /// `configure trust-cert-once` and removed by the helper when that connection ends.
-pub const SESSION_TRUST_PATH: &str = "/run/cosmic-applet-fortivpn/session-trust";
+///
+/// ```
+/// use cosmic_applet_fortivpn::session_trust_path;
+///
+/// let path = session_trust_path(&"ace".parse().unwrap());
+/// assert_eq!(path.to_str(), Some("/run/cosmic-applet-fortivpn/session-trust-ace"));
+/// ```
+pub fn session_trust_path(profile: &profile::ProfileId) -> std::path::PathBuf {
+    std::path::Path::new(RUN_DIR).join(format!("session-trust-{profile}"))
+}

@@ -9,16 +9,21 @@
 //! can restore routes and DNS. Its last step, logging out at the gateway, can hang when the
 //! network is gone; once the rest is done it gets [`LOGOUT_GRACE`], then SIGKILL.
 //!
+//! One helper runs per profile at a time; helpers for different profiles run side by side.
+//! Each holds its profile's lock, config file and session trust, and reserves a port for
+//! openfortivpn's SAML listener until the login arrived.
+//!
 //! This runs as root: it must not panic, and it never passes caller input to openfortivpn
 //! other than validated credentials. An intermediate certificate from the caller is only used
 //! after the helper validated the gateway's chain with it against the system roots itself.
 
 use cosmic_applet_fortivpn::{
-    RUN_DIR, SESSION_TRUST_PATH, certcheck,
+    RUN_DIR, certcheck,
     gateway::{CertDigest, Gateway},
     openfortivpn::{self, OutputParser},
     profile::{LoginMethod, Profile, ProfileId},
     protocol::{Credentials, Event, HelperError, Login, Request},
+    saml, session_trust_path,
 };
 use rustix::{
     fs::{FlockOperation, flock},
@@ -111,20 +116,25 @@ fn run(events: &mut Events) -> Result<Option<i32>, HelperError> {
         _ => return Err(HelperError::BadRequest),
     };
 
-    let _lock = lock()?;
+    create_run_dir()?;
+    let _lock = lock(&format!("{}.lock", profile.id))?.ok_or(HelperError::Busy)?;
     let mut trusted: Vec<CertDigest> = read_session_trust(&profile.id).into_iter().collect();
     if let Some(intermediate) = &request.intermediate {
         trusted.extend(verify_intermediate(&profile.gateway, intermediate, events));
     }
-    let config = ConfigFile::write(&profile.gateway, &trusted, credentials)?;
-    let mut child = spawn(&config.path, &request.login)?;
+    let config = ConfigFile::write(&profile.id, &profile.gateway, &trusted, credentials)?;
+    let mut saml_port = match request.login {
+        Login::Saml => Some(SamlPort::reserve()?),
+        Login::Password(_) => None,
+    };
+    let mut child = spawn(&config.path, saml_port.as_ref().map(|p| p.port))?;
 
     let (tx, rx) = mpsc::channel();
     forward_lines(child.stdout.take(), tx.clone());
     forward_lines(child.stderr.take(), tx.clone());
     watch_stdin(stdin, tx);
 
-    supervise(&mut child, &rx, events);
+    supervise(&mut child, &rx, events, &mut saml_port);
 
     let status = child
         .wait()
@@ -143,25 +153,51 @@ fn read_request(stdin: &mut impl BufRead) -> Result<Request, HelperError> {
     Request::parse(line).map_err(|_| HelperError::BadRequest)
 }
 
-/// Takes the lock that allows only one tunnel at a time. Held until the returned file drops.
-fn lock() -> Result<File, HelperError> {
-    let failed = |err: io::Error| HelperError::Failed(format!("{RUN_DIR}: {err}"));
+fn create_run_dir() -> Result<(), HelperError> {
     DirBuilder::new()
         .mode(0o700)
         .recursive(true)
         .create(RUN_DIR)
-        .map_err(failed)?;
+        .map_err(|err| HelperError::Failed(format!("{RUN_DIR}: {err}")))
+}
+
+/// Takes the lock file `name` in the runtime directory; `None` if another helper holds it.
+/// Held until the returned file drops, also when the helper dies.
+fn lock(name: &str) -> Result<Option<File>, HelperError> {
+    let path = Path::new(RUN_DIR).join(name);
+    let failed = |err: io::Error| HelperError::Failed(format!("{}: {err}", path.display()));
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .mode(0o600)
-        .open(Path::new(RUN_DIR).join("lock"))
+        .open(&path)
         .map_err(failed)?;
     match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(file),
-        Err(rustix::io::Errno::WOULDBLOCK) => Err(HelperError::Busy),
+        Ok(()) => Ok(Some(file)),
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
         Err(err) => Err(failed(err.into())),
+    }
+}
+
+/// A port for openfortivpn's SAML listener, reserved against other helpers until the login
+/// arrived. The gateway's own port comes first, since the login in the system browser only
+/// works there.
+struct SamlPort {
+    port: u16,
+    _lock: File,
+}
+
+impl SamlPort {
+    fn reserve() -> Result<Self, HelperError> {
+        for port in saml::PORTS {
+            if let Some(lock) = lock(&format!("saml-{port}.lock"))? {
+                return Ok(Self { port, _lock: lock });
+            }
+        }
+        Err(HelperError::Failed(
+            "no free port for the SAML login".into(),
+        ))
     }
 }
 
@@ -193,15 +229,17 @@ fn verify_intermediate(
 /// in the root-only runtime directory, and only while the connection runs.
 struct ConfigFile {
     path: PathBuf,
+    session_trust: PathBuf,
 }
 
 impl ConfigFile {
     fn write(
+        profile: &ProfileId,
         gateway: &Gateway,
         trusted: &[CertDigest],
         credentials: Option<&Credentials>,
     ) -> Result<Self, HelperError> {
-        let path = Path::new(RUN_DIR).join("openfortivpn.conf");
+        let path = Path::new(RUN_DIR).join(format!("openfortivpn-{profile}.conf"));
         let text = openfortivpn::config_file(gateway, trusted, credentials);
         OpenOptions::new()
             .create(true)
@@ -211,14 +249,17 @@ impl ConfigFile {
             .open(&path)
             .and_then(|mut file| file.write_all(text.as_bytes()))
             .map_err(|err| HelperError::Failed(format!("{}: {err}", path.display())))?;
-        Ok(Self { path })
+        Ok(Self {
+            path,
+            session_trust: session_trust_path(profile),
+        })
     }
 }
 
 impl Drop for ConfigFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
-        let _ = fs::remove_file(SESSION_TRUST_PATH);
+        let _ = fs::remove_file(&self.session_trust);
     }
 }
 
@@ -226,7 +267,10 @@ impl Drop for ConfigFile {
 /// by `configure trust-cert-once` as `<profile> <digest>`; an unreadable or invalid file, or
 /// one for another profile, trusts nothing.
 fn read_session_trust(profile: &ProfileId) -> Option<CertDigest> {
-    parse_session_trust(&fs::read_to_string(SESSION_TRUST_PATH).ok()?, profile)
+    parse_session_trust(
+        &fs::read_to_string(session_trust_path(profile)).ok()?,
+        profile,
+    )
 }
 
 fn parse_session_trust(text: &str, profile: &ProfileId) -> Option<CertDigest> {
@@ -234,13 +278,13 @@ fn parse_session_trust(text: &str, profile: &ProfileId) -> Option<CertDigest> {
     (id == profile.as_str()).then(|| digest.parse().ok())?
 }
 
-/// Starts openfortivpn with our config file and a clean environment. A password login needs
-/// no option: the credentials are in the config file.
-fn spawn(config: &Path, login: &Login) -> Result<Child, HelperError> {
+/// Starts openfortivpn with our config file and a clean environment; with a SAML port for a
+/// SAML login. A password login needs no option: the credentials are in the config file.
+fn spawn(config: &Path, saml_port: Option<u16>) -> Result<Child, HelperError> {
     let mut command = Command::new(openfortivpn::OPENFORTIVPN);
     command.arg("-c").arg(config);
-    if let Login::Saml = login {
-        command.arg("--saml-login");
+    if let Some(port) = saml_port {
+        command.arg(format!("--saml-login={port}"));
     }
     command
         .env_clear()
@@ -287,7 +331,13 @@ fn watch_stdin(mut stdin: impl Read + Send + 'static, tx: mpsc::Sender<Input>) {
 
 /// Relays openfortivpn's output as events until both its streams close. Stops it when the
 /// applet disconnects, or when it is stuck after an error it does not exit on by itself.
-fn supervise(child: &mut Child, rx: &mpsc::Receiver<Input>, events: &mut Events) {
+/// Releases the SAML port once openfortivpn has the login.
+fn supervise(
+    child: &mut Child,
+    rx: &mpsc::Receiver<Input>,
+    events: &mut Events,
+    saml_port: &mut Option<SamlPort>,
+) {
     let mut parser = OutputParser::default();
     let mut stop = Stop::default();
     let mut open_streams = 2;
@@ -309,6 +359,9 @@ fn supervise(child: &mut Child, rx: &mpsc::Receiver<Input>, events: &mut Events)
                 let Some(event) = parser.parse_line(&line) else {
                     continue;
                 };
+                if matches!(event, Event::SamlReceived | Event::Up) {
+                    *saml_port = None;
+                }
                 let fatal = matches!(event, Event::CertUntrusted(_) | Event::AuthFailed);
                 events.send(&event);
                 if fatal && stop.ask(Instant::now()) {

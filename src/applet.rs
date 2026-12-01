@@ -6,7 +6,8 @@
 //! forwards the user's clicks to it ([`crate::client`]). The agent owns the tunnel.
 //!
 //! The popover lists the VPN accounts (profiles), each with its own state and connect button.
-//! One tunnel runs at a time, so connecting one disconnects another. Below the list, expandable settings add, change and remove accounts.
+//! By default the tunnels run side by side; with a setting turned off, connecting one
+//! disconnects the others. Below the list, expandable settings add, change and remove accounts.
 
 use crate::{
     bus::{AgentProxy, ConnectionInfo, ProfileInfo, Snapshot, State},
@@ -93,6 +94,7 @@ pub enum Message {
     RemoveProfile(String),
     ForgetCert(String),
     SetAutoReconnect(bool),
+    SetAllowConcurrent(bool),
     /// A call to the agent finished.
     Called(Result<(), String>),
     /// Redraw, for the uptime.
@@ -182,6 +184,10 @@ impl cosmic::Application for Applet {
             Message::SetAutoReconnect(enabled) => {
                 return self
                     .call(move |agent| async move { agent.set_auto_reconnect(enabled).await });
+            }
+            Message::SetAllowConcurrent(enabled) => {
+                return self
+                    .call(move |agent| async move { agent.set_allow_concurrent(enabled).await });
             }
             Message::Called(Err(err)) => tracing::warn!(%err, "call to the agent failed"),
             Message::Called(Ok(())) => {}
@@ -516,7 +522,11 @@ impl Applet {
             .label(fl!("auto-reconnect"))
             .on_toggle(Message::SetAutoReconnect)
             .width(Length::Fill);
-        section = section.push(reconnect);
+        let concurrent = toggler(snapshot.allow_concurrent)
+            .label(fl!("allow-concurrent"))
+            .on_toggle(Message::SetAllowConcurrent)
+            .width(Length::Fill);
+        section = section.push(reconnect).push(concurrent);
         column![toggle, padded_control(section)].into()
     }
 
@@ -672,6 +682,9 @@ fn status_text(snapshot: Option<&Snapshot>) -> String {
     };
     let shown = headline_connections(snapshot);
     match (snapshot.state, shown.first()) {
+        (State::Connected, _) if shown.len() > 1 => {
+            fl!("status-connected-count", count = shown.len())
+        }
         (_, Some(connection)) => connection_status_text(connection),
         (state, None) => state_text(state, ""),
     }
@@ -709,6 +722,8 @@ pub(crate) fn failure_text(connection: &ConnectionInfo) -> String {
         "stopped" => fl!("error-stopped"),
         "lost" => fl!("error-lost"),
         "unreachable" => fl!("error-unreachable", reason = reason),
+        "conflict-dns" => fl!("error-conflict-dns"),
+        "conflict-full-tunnel" => fl!("error-conflict-full-tunnel"),
         _ => fl!("error-other", reason = reason),
     }
 }

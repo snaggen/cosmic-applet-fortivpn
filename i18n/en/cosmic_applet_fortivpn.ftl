@@ -7,6 +7,7 @@ status-disconnecting = Disconnecting…
 status-cert-untrusted = Certificate not trusted
 status-failed = Connection failed
 status-interrupted = Connection interrupted
+status-connected-count = Connected ({ $count })
 status-unavailable = Unavailable
 
 connect = Connect
@@ -32,6 +33,8 @@ error-auth-failed = The gateway rejected the login.
 error-not-authorized = Not allowed to start the VPN: { $reason }
 error-lost = The VPN connection stopped responding, probably because the network changed.
 error-unreachable = The VPN gateway cannot be reached: { $reason }
+error-conflict-dns = This connection cannot run next to the others: DNS is not managed by systemd-resolved, so the connections would overwrite each other's name servers.
+error-conflict-full-tunnel = This connection cannot run next to the others: one of them sends all traffic through the VPN.
 error-stopped = The VPN connection stopped unexpectedly.
 error-other = The VPN could not be started: { $reason }
 
@@ -63,6 +66,7 @@ decimal-separator = .
 
 status-reconnecting = Reconnecting…
 auto-reconnect = Reconnect automatically
+allow-concurrent = Allow several connections at once
 notify-reconnect-failed = The VPN could not reconnect
 
 password-dialog-title = Log in to the VPN

@@ -83,8 +83,10 @@ impl OutputParser {
             return self.parse_cert_line(text);
         }
 
-        let event = if text.starts_with("Listening for SAML login") {
-            Event::SamlReady
+        let event = if let Some(rest) = text.strip_prefix("Listening for SAML login") {
+            // `Listening for SAML login on port 8020`
+            let port = rest.rsplit(' ').next().and_then(|p| p.parse().ok());
+            Event::SamlReady(port.unwrap_or(crate::saml::DEFAULT_PORT))
         } else if text.starts_with("Processing HTTP SAML request") {
             Event::SamlReceived
         } else if text.starts_with("Tunnel is up and running") {
@@ -253,7 +255,7 @@ mod tests {
     #[test]
     fn saml_login_and_tunnel_up() {
         let output = "\
-INFO:   Listening for SAML login on port 8020
+INFO:   Listening for SAML login on port 8021
 INFO:   Authenticate at 'https://vpn.example.com:10443/remote/saml/start?redirect=1'
 INFO:   Processing HTTP SAML request
 INFO:   Interface ppp0 is UP.
@@ -262,7 +264,7 @@ INFO:   Tunnel is up and running.
         assert_eq!(
             parse_all(output),
             vec![
-                Event::SamlReady,
+                Event::SamlReady(8021),
                 Event::Log(
                     "INFO:   Authenticate at 'https://vpn.example.com:10443/remote/saml/start?redirect=1'"
                         .into()

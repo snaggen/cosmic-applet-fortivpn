@@ -9,7 +9,8 @@ This project is not affiliated with Fortinet.
 
 ## Features
 
-- **Several VPN accounts**, one tunnel at a time. Connecting an account disconnects the
+- **Several VPN accounts**, connected side by side (see [Several tunnels](#several-tunnels)).
+  With "Allow several connections at once" turned off, connecting an account disconnects the
   current one first.
 - **SAML single sign-on** in a small login window of its own. While the identity provider's
   session is valid, the login completes without showing a window. A second factor works,
@@ -89,6 +90,7 @@ You manage accounts under **Settings** in the popover:
 - add, change and remove accounts
 - forget a trusted certificate
 - turn on "Reconnect automatically"
+- turn off "Allow several connections at once"
 
 Connecting needs no password, because polkit lets the active local user start the VPN
 helper. Changing accounts or certificates needs an administrator password.
@@ -143,16 +145,29 @@ traffic. It probes the tunnel by asking the VPN's own DNS server:
 
 If the DNS server does not answer, the tunnel counts as lost.
 
+### Several tunnels
+
+Each account gets its own helper and openfortivpn, and the tunnels run side by side. Two
+things could collide, and the agent checks both:
+
+- **DNS:** each tunnel keeps its own name servers only when systemd-resolved manages
+  `/etc/resolv.conf`. openfortivpn then hands them over per interface. Without resolved, a
+  second tunnel is refused.
+- **Routes:** a tunnel that sends all traffic through the VPN would also take the other
+  tunnels' traffic. A tunnel that comes up next to such a tunnel is taken down again.
+
+Logins that start at the same time each get their own port for openfortivpn's SAML listener.
+
 ### Files
 
 | Path | Contents |
 |---|---|
 | `/etc/cosmic-applet-fortivpn/profiles/<id>.conf` | Accounts (owned by root, world-readable, no secrets) |
-| `/run/cosmic-applet-fortivpn/` | The helper's lock and the generated openfortivpn config (root only, while connected) |
+| `/run/cosmic-applet-fortivpn/` | Per account: the helper's lock and the generated openfortivpn config; the SAML port locks (root only, while connected) |
 | `/usr/local/libexec/cosmic-applet-fortivpn-{helper,configure}` | Root helpers |
 | `/usr/share/polkit-1/actions/io.github.snaggen.CosmicAppletFortivpn.policy` | polkit policy |
 | `~/.local/share/cosmic-applet-fortivpn/webview/<id>/` | The login window's browser profile for each account (private) |
-| `~/.config/cosmic/io.github.snaggen.CosmicAppletFortivpn/` | User settings: reconnecting, usernames |
+| `~/.config/cosmic/io.github.snaggen.CosmicAppletFortivpn/` | User settings: reconnecting, several connections, usernames |
 | Keyring | Remembered passwords |
 
 An account file looks like this:

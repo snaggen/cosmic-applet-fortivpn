@@ -7,6 +7,7 @@ status-disconnecting = Kopplar från…
 status-cert-untrusted = Certifikatet är inte betrott
 status-failed = Anslutningen misslyckades
 status-interrupted = Anslutningen avbröts
+status-connected-count = Ansluten ({ $count })
 status-unavailable = Inte tillgänglig
 
 connect = Anslut
@@ -32,6 +33,8 @@ error-auth-failed = Gatewayen avvisade inloggningen.
 error-not-authorized = Saknar behörighet att starta VPN:et: { $reason }
 error-lost = VPN-anslutningen slutade svara, troligen för att nätverket ändrades.
 error-unreachable = VPN-gatewayen går inte att nå: { $reason }
+error-conflict-dns = Anslutningen kan inte köras samtidigt med de andra: DNS hanteras inte av systemd-resolved, så anslutningarna skulle skriva över varandras namnservrar.
+error-conflict-full-tunnel = Anslutningen kan inte köras samtidigt med de andra: en av dem skickar all trafik genom VPN:et.
 error-stopped = VPN-anslutningen avbröts oväntat.
 error-other = VPN:et kunde inte startas: { $reason }
 
@@ -63,6 +66,7 @@ decimal-separator = ,
 
 status-reconnecting = Återansluter…
 auto-reconnect = Återanslut automatiskt
+allow-concurrent = Tillåt flera anslutningar samtidigt
 notify-reconnect-failed = VPN:et kunde inte återansluta
 
 password-dialog-title = Logga in på VPN:et

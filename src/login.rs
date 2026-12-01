@@ -10,7 +10,7 @@
 use cosmic_applet_fortivpn::{
     gateway::CertDigest,
     profile::{LEGACY_ID, ProfileId},
-    saml::{self, SamlId},
+    saml::SamlId,
 };
 use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -102,11 +102,11 @@ const HAND_OVER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Hands the id to openfortivpn's SAML listener the way the browser would have: one request,
 /// then openfortivpn answers with a status page and closes the connection.
-pub async fn hand_over(id: SamlId) -> Result<(), String> {
+pub async fn hand_over(id: SamlId, port: u16) -> Result<(), String> {
     let exchange = async {
-        let mut stream = TcpStream::connect(saml::LISTENER_ADDR).await?;
+        let mut stream = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?;
         // One write: openfortivpn reads the request with a single read().
-        stream.write_all(id.request().as_bytes()).await?;
+        stream.write_all(id.request(port).as_bytes()).await?;
         let mut reply = Vec::new();
         stream.read_to_end(&mut reply).await?;
         Ok::<_, std::io::Error>(reply)

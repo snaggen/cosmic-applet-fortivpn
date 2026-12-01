@@ -8,7 +8,7 @@
 //! activation starts the agent on first use.
 
 use crate::{
-    state::{Failure, Status},
+    state::{Conflict, Failure, Status},
     stats::Traffic,
 };
 use cosmic::iced::{Subscription, futures::SinkExt, stream};
@@ -258,6 +258,8 @@ pub struct Snapshot {
     pub configure_error: String,
     /// The setting: reconnect by itself after the tunnel went down or after sleep.
     pub auto_reconnect: bool,
+    /// The setting: several tunnels at once, instead of switching.
+    pub allow_concurrent: bool,
 }
 
 impl Snapshot {
@@ -285,8 +287,9 @@ impl Snapshot {
     }
 
     /// Adds the settings.
-    pub fn with_settings(mut self, auto_reconnect: bool) -> Self {
+    pub fn with_settings(mut self, auto_reconnect: bool, allow_concurrent: bool) -> Self {
         self.auto_reconnect = auto_reconnect;
+        self.allow_concurrent = allow_concurrent;
         self
     }
 
@@ -338,6 +341,7 @@ impl Snapshot {
             configuring: flag("Configuring"),
             configure_error: string("ConfigureError"),
             auto_reconnect: flag("AutoReconnect"),
+            allow_concurrent: flag("AllowConcurrent"),
         }
     }
 }
@@ -365,6 +369,8 @@ fn failure_code(failure: &Failure) -> (String, String) {
         Failure::Stopped => ("stopped", ""),
         Failure::Lost => ("lost", ""),
         Failure::Unreachable(why) => ("unreachable", why.as_str()),
+        Failure::Conflict(Conflict::Dns) => ("conflict-dns", ""),
+        Failure::Conflict(Conflict::FullTunnel) => ("conflict-full-tunnel", ""),
         Failure::Other(why) => ("other", why.as_str()),
     };
     (code.to_owned(), detail.to_owned())
@@ -394,6 +400,7 @@ pub enum AgentCommand {
     RemoveProfile(ProfileId),
     ForgetCert(ProfileId),
     SetAutoReconnect(bool),
+    SetAllowConcurrent(bool),
 }
 
 fn invalid(err: impl std::fmt::Display) -> zbus::fdo::Error {
@@ -408,7 +415,8 @@ pub struct AgentInterface {
 
 #[zbus::interface(name = "io.github.snaggen.CosmicAppletFortivpn1")]
 impl AgentInterface {
-    /// Connects the profile `id`, disconnecting another one first.
+    /// Connects the profile `id`. Unless several connections are allowed, another profile's
+    /// connection is taken down first.
     fn connect(&self, id: String) -> zbus::fdo::Result<()> {
         let id = id.parse().map_err(invalid)?;
         let _ = self.commands.send(AgentCommand::Connect(id));
@@ -467,9 +475,21 @@ impl AgentInterface {
         let _ = self.commands.send(AgentCommand::SetAutoReconnect(enabled));
     }
 
+    /// Allows several connections at once, or switches between profiles. A user setting.
+    fn set_allow_concurrent(&self, enabled: bool) {
+        let _ = self
+            .commands
+            .send(AgentCommand::SetAllowConcurrent(enabled));
+    }
+
     #[zbus(property)]
     fn auto_reconnect(&self) -> bool {
         self.snapshot.auto_reconnect
+    }
+
+    #[zbus(property)]
+    fn allow_concurrent(&self) -> bool {
+        self.snapshot.allow_concurrent
     }
 
     #[zbus(property)]
@@ -534,6 +554,9 @@ async fn publish(iface: &InterfaceRef<AgentInterface>, new: Snapshot) -> zbus::R
     }
     if old.auto_reconnect != new.auto_reconnect {
         guard.auto_reconnect_changed(emitter).await?;
+    }
+    if old.allow_concurrent != new.allow_concurrent {
+        guard.allow_concurrent_changed(emitter).await?;
     }
     if old.configure_error != new.configure_error {
         guard.configure_error_changed(emitter).await?;
@@ -637,6 +660,7 @@ pub trait Agent {
     fn remove_profile(&self, id: &str) -> zbus::Result<()>;
     fn forget_cert(&self, id: &str) -> zbus::Result<()>;
     fn set_auto_reconnect(&self, enabled: bool) -> zbus::Result<()>;
+    fn set_allow_concurrent(&self, enabled: bool) -> zbus::Result<()>;
 }
 
 #[cfg(test)]
@@ -708,6 +732,11 @@ mod tests {
         assert!(connected.connected_since > 0);
         assert_eq!(connected.address, "192.0.2.1");
         assert_eq!(connected.traffic.received, 7);
+        assert_eq!(
+            ConnectionInfo::new(&id("x"), &Status::Failed(Failure::Conflict(Conflict::Dns)))
+                .failure,
+            "conflict-dns"
+        );
     }
 
     #[test]
@@ -764,7 +793,7 @@ mod tests {
         let snapshot = Snapshot::new(vec![connection])
             .with_profiles(&profiles, None)
             .with_configure(true, Some("denied"))
-            .with_settings(true);
+            .with_settings(true, true);
         let value = |v: zbus::zvariant::Value<'_>| OwnedValue::try_from(v).unwrap();
         let connections: Vec<ConnectionTuple> = snapshot
             .connections
@@ -784,6 +813,7 @@ mod tests {
             ("Configuring", value(true.into())),
             ("ConfigureError", value("denied".into())),
             ("AutoReconnect", value(true.into())),
+            ("AllowConcurrent", value(true.into())),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v))

@@ -8,20 +8,21 @@
 //! trust a certificate, to give a password, or to log in in the browser. It has no window
 //! otherwise.
 //!
-//! Each profile has its own [`Connection`]. One runs at a time: connecting a profile
-//! disconnects the others first. Dialogs are shown one at a time, in the order the
-//! connections were started.
+//! Each profile has its own [`Connection`]. By default they run side by side, as long as they
+//! do not collide ([`crate::conflict`]); with "allow several connections" turned off,
+//! connecting a profile disconnects the others first. Dialogs are shown
+//! one at a time, in the order the connections were started.
 
 use crate::{
     bus::{self, AgentCommand, BusUpdate, ConnectionInfo, Snapshot},
-    fl, keyring,
+    conflict, fl, keyring,
     liveness::{self, STALL_BEFORE_PROBE, STALL_WITHOUT_PROBE, Watch},
     login::{self, LoginResult},
     netwatch::{self, Change},
     notify::{self, Notification},
     reconnect::{self, Reconnect},
     sleep::{self, SleepUpdate},
-    state::{Effect, Failure, Status},
+    state::{Conflict, Effect, Failure, Status},
     stats::{Counters, Meter, Traffic},
     tunnel::{self, TunnelCommand},
 };
@@ -58,6 +59,8 @@ const APP_ID: &str = "io.github.snaggen.CosmicAppletFortivpn";
 const CONFIG_VERSION: u64 = 1;
 /// cosmic-config key: reconnect by itself (off by default).
 const AUTO_RECONNECT: &str = "auto_reconnect";
+/// cosmic-config key: several connections at once (on by default).
+const ALLOW_CONCURRENT: &str = "allow_concurrent";
 
 /// Size of the certificate dialog. Wayland lets the compositor place it.
 const CERT_DIALOG_SIZE: Size = Size::new(560.0, 520.0);
@@ -252,6 +255,7 @@ struct Agent {
     /// The agent's settings, `None` if cosmic-config cannot be used.
     config: Option<cosmic_config::Config>,
     auto_reconnect: bool,
+    allow_concurrent: bool,
     /// Numbers reconnects and certificate checks, so a cancelled one's result is ignored.
     serial: u64,
     /// The profiles that were up when the system went to sleep: reconnect after resume.
@@ -347,6 +351,7 @@ impl cosmic::Application for Agent {
             holding_sleep: false,
             config: None,
             auto_reconnect: false,
+            allow_concurrent: true,
             serial: 0,
             connect_after_resume: Vec::new(),
         };
@@ -354,6 +359,7 @@ impl cosmic::Application for Agent {
         match cosmic_config::Config::new(APP_ID, CONFIG_VERSION) {
             Ok(config) => {
                 agent.auto_reconnect = config.get(AUTO_RECONNECT).unwrap_or(false);
+                agent.allow_concurrent = config.get(ALLOW_CONCURRENT).unwrap_or(true);
                 agent.config = Some(config);
             }
             Err(err) => tracing::warn!(%err, "settings unavailable"),
@@ -577,6 +583,10 @@ impl Agent {
             }
             BusUpdate::Command(AgentCommand::SetAutoReconnect(enabled)) => {
                 self.set_auto_reconnect(enabled);
+            }
+            BusUpdate::Command(AgentCommand::SetAllowConcurrent(enabled)) => {
+                self.allow_concurrent = enabled;
+                self.save_setting(ALLOW_CONCURRENT, enabled);
             }
             BusUpdate::Command(AgentCommand::ForgetCert(id)) => {
                 return self.configure(vec!["forget-cert".into(), id.to_string()], None);
@@ -807,7 +817,7 @@ impl Agent {
     }
 
     /// Follow-ups of a change of a profile's state: reconnecting, the notification, a
-    /// rejected password.
+    /// rejected password, and a tunnel that collides with the others.
     fn on_status_change(&mut self, id: &ProfileId, before: &Status) -> AgentTask {
         let Some(connection) = self.connections.get_mut(id) else {
             return Task::none();
@@ -824,7 +834,12 @@ impl Agent {
                 self.notify_failure(id, before, Some(fl!("notify-reconnect-failed")))
             }
         };
-        Task::batch([reconnect, notification, self.forget_rejected_password(id)])
+        Task::batch([
+            reconnect,
+            notification,
+            self.forget_rejected_password(id),
+            self.check_full_tunnel(id, before),
+        ])
     }
 
     /// A rejected password must not be used again.
@@ -839,6 +854,34 @@ impl Agent {
         tracing::info!(%id, "login rejected, forgetting the stored password");
         let id = id.clone();
         cosmic::task::future(async move { Message::KeyringDone(keyring::forget(id).await) })
+    }
+
+    /// A tunnel that just came up next to others must not route all traffic, and must not
+    /// sit next to one that does: the newcomer goes down again.
+    fn check_full_tunnel(&mut self, id: &ProfileId, before: &Status) -> AgentTask {
+        let came_up = !matches!(before, Status::Connected { .. })
+            && self
+                .connections
+                .get(id)
+                .is_some_and(Connection::is_connected);
+        let interfaces: Vec<String> = self
+            .connections
+            .values()
+            .filter(|c| c.is_connected())
+            .filter_map(|c| c.interface.clone())
+            .collect();
+        if !came_up || interfaces.len() < 2 {
+            return Task::none();
+        }
+        let names: Vec<&str> = interfaces.iter().map(String::as_str).collect();
+        let full = conflict::full_tunnels(&names);
+        if full.is_empty() {
+            return Task::none();
+        }
+        tracing::warn!(%id, ?full, "a tunnel routes all traffic, it cannot run next to others");
+        self.step(id, |status| {
+            status.fail(Failure::Conflict(Conflict::FullTunnel))
+        })
     }
 
     /// Decides what a status change means for reconnecting, and starts or continues it.
@@ -998,10 +1041,11 @@ impl Agent {
                 _ => self.run_login(id),
             },
             Effect::StartHelper => self.start_helper(id),
-            Effect::DeliverSamlId(saml_id) => {
+            Effect::DeliverSamlId(saml_id, port) => {
+                tracing::info!(%id, port, "handing the login to openfortivpn");
                 let id = id.clone();
                 cosmic::task::future(async move {
-                    Message::HandedOver(id, login::hand_over(saml_id).await)
+                    Message::HandedOver(id, login::hand_over(saml_id, port).await)
                 })
             }
             Effect::OpenLoginPage => {
@@ -1180,8 +1224,8 @@ impl Agent {
             .unwrap_or_default()
     }
 
-    /// Connects `id`. The other profiles go down first, including a failure or question shown
-    /// for them and a reconnect under way.
+    /// Connects `id`. Unless several connections are allowed, the others are taken down
+    /// first; if they are allowed, a tunnel that would collide with the others fails at once.
     fn connect_profile(&mut self, id: ProfileId) -> AgentTask {
         if self.profile(&id).is_none() {
             tracing::warn!(%id, "no such profile");
@@ -1198,24 +1242,36 @@ impl Agent {
             .connections
             .iter()
             .any(|(other, c)| *other != id && c.status.is_busy());
-        let others: Vec<ProfileId> = self
-            .connections
-            .keys()
-            .filter(|other| **other != id)
-            .cloned()
-            .collect();
-        let mut tasks = Vec::new();
-        for other in &others {
-            self.cancel_reconnect(other);
-            tasks.push(self.step(other, Status::disconnect));
+        if !self.allow_concurrent {
+            // Switching: the other profiles go down, including a failure or question shown
+            // for them and a reconnect under way.
+            let others: Vec<ProfileId> = self
+                .connections
+                .keys()
+                .filter(|other| **other != id)
+                .cloned()
+                .collect();
+            let mut tasks = Vec::new();
+            for other in &others {
+                self.cancel_reconnect(other);
+                tasks.push(self.step(other, Status::disconnect));
+            }
+            if others_busy {
+                tracing::info!(%id, "switching profiles");
+                self.pending_connect = Some(id);
+            } else {
+                tasks.push(self.start(&id));
+            }
+            return Task::batch(tasks);
         }
-        if others_busy {
-            tracing::info!(%id, "switching profiles");
-            self.pending_connect = Some(id);
-        } else {
-            tasks.push(self.start(&id));
+        if others_busy && !conflict::dns_per_interface() {
+            tracing::warn!(%id, "DNS is not managed per interface, not starting a second tunnel");
+            let connection = self.connections.entry(id).or_insert_with(Connection::new);
+            connection.started = Instant::now();
+            connection.status = Status::Failed(Failure::Conflict(Conflict::Dns));
+            return Task::none();
         }
-        Task::batch(tasks)
+        self.start(&id)
     }
 
     /// Starts a profile's connection: the certificate check first.
@@ -1408,7 +1464,7 @@ impl Agent {
         let snapshot = Snapshot::new(connections.iter().map(|(id, c)| c.info(id)).collect())
             .with_profiles(&self.profiles, self.profiles_error.as_deref())
             .with_configure(self.configuring, self.configure_error.as_deref())
-            .with_settings(self.auto_reconnect);
+            .with_settings(self.auto_reconnect, self.allow_concurrent);
         if self.published.as_ref() == Some(&snapshot) {
             return;
         }

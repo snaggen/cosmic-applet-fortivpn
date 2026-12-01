@@ -53,7 +53,20 @@ pub enum Failure {
     Lost,
     /// The gateway could not be reached before connecting.
     Unreachable(String),
+    /// This tunnel cannot run next to the others.
+    Conflict(Conflict),
     Other(String),
+}
+
+/// Why a tunnel cannot run next to the others.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Conflict {
+    /// DNS is not managed per interface (no systemd-resolved): the tunnels would overwrite each
+    /// other's name servers.
+    Dns,
+    /// A tunnel routes all traffic (a default route): the other tunnels' traffic would go
+    /// through it.
+    FullTunnel,
 }
 
 /// What the applet must do after a transition.
@@ -68,8 +81,8 @@ pub enum Effect {
     /// Log in (the login window, or credentials for a password profile), then report with
     /// [`Status::on_login`].
     Login,
-    /// Hand openfortivpn the id from the login window (on its SAML listener).
-    DeliverSamlId(SamlId),
+    /// Hand openfortivpn the id from the login window (on its SAML listener's port).
+    DeliverSamlId(SamlId, u16),
     /// The login window failed: open the login page in the system browser.
     OpenLoginPage,
     /// Check the gateway certificate, then report with [`Status::on_cert_checked`].
@@ -185,10 +198,10 @@ impl Status {
     /// Applies an event from the helper.
     pub fn on_event(&mut self, event: Event, now: Instant) -> Effect {
         match event {
-            Event::SamlReady if self.is_active() => {
+            Event::SamlReady(port) if self.is_active() => {
                 let previous = std::mem::replace(self, Self::WaitingForLogin);
                 return match previous {
-                    Self::Starting(id) => Effect::DeliverSamlId(id),
+                    Self::Starting(id) => Effect::DeliverSamlId(id, port),
                     _ => Effect::OpenLoginPage,
                 };
             }
@@ -201,7 +214,7 @@ impl Status {
             Event::Exited(_) => self.on_exit(),
             // The agent logs these with the profile they belong to.
             Event::Log(_) => {}
-            Event::SamlReady | Event::SamlReceived | Event::Up => {}
+            Event::SamlReady(_) | Event::SamlReceived | Event::Up => {}
         }
         Effect::None
     }
@@ -289,8 +302,8 @@ mod tests {
         );
         assert_eq!(status, Status::Starting(id()));
         assert_eq!(
-            status.on_event(Event::SamlReady, now),
-            Effect::DeliverSamlId(id())
+            status.on_event(Event::SamlReady(8021), now),
+            Effect::DeliverSamlId(id(), 8021)
         );
         assert_eq!(status, Status::WaitingForLogin);
         status.on_event(Event::SamlReceived, now);
@@ -315,7 +328,7 @@ mod tests {
         );
         assert_eq!(status, Status::Connecting);
         assert_eq!(
-            status.on_event(Event::SamlReady, now),
+            status.on_event(Event::SamlReady(8020), now),
             Effect::OpenLoginPage
         );
         assert_eq!(status, Status::WaitingForLogin);
@@ -474,7 +487,7 @@ mod tests {
         let now = Instant::now();
         let mut status = Status::Disconnected;
         status.on_event(Event::Up, now);
-        status.on_event(Event::SamlReady, now);
+        status.on_event(Event::SamlReady(8020), now);
         assert_eq!(status, Status::Disconnected);
     }
 }

@@ -22,9 +22,10 @@
 //! This runs as root: it must not panic.
 
 use cosmic_applet_fortivpn::{
-    RUN_DIR, SESSION_TRUST_PATH,
+    RUN_DIR,
     gateway::{self, CertDigest, Gateway},
     profile::{self, LoginMethod, PROFILES_DIR, Profile, ProfileId},
+    session_trust_path,
 };
 use std::{
     fs::{self, DirBuilder, OpenOptions},
@@ -71,7 +72,7 @@ fn run(args: &[String]) -> Result<(), String> {
     match plan(current, &id, args)? {
         Change::Write(profile) => {
             write_profile(&profile)?;
-            clear_session_trust()
+            clear_session_trust(&profile.id)
         }
         Change::Remove(id) => {
             match fs::remove_file(id.path()) {
@@ -80,7 +81,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
                 _ => {}
             }
-            clear_session_trust()
+            clear_session_trust(&id)
         }
         Change::TrustOnce(id, digest) => write_session_trust(&id, &digest),
     }
@@ -176,7 +177,8 @@ fn write_profile(profile: &Profile) -> Result<(), String> {
 /// Trusts a certificate for the next connection of a profile: root-only, in the helper's
 /// runtime dir.
 fn write_session_trust(id: &ProfileId, digest: &CertDigest) -> Result<(), String> {
-    let failed = |err: std::io::Error| format!("{SESSION_TRUST_PATH}: {err}");
+    let path = session_trust_path(id);
+    let failed = |err: std::io::Error| format!("{}: {err}", path.display());
     DirBuilder::new()
         .mode(0o700)
         .recursive(true)
@@ -187,16 +189,17 @@ fn write_session_trust(id: &ProfileId, digest: &CertDigest) -> Result<(), String
         .truncate(true)
         .write(true)
         .mode(0o600)
-        .open(SESSION_TRUST_PATH)
+        .open(&path)
         .and_then(|mut file| file.write_all(format!("{id} {digest}\n").as_bytes()))
         .map_err(failed)
 }
 
-/// A certificate trusted once belonged to the profiles as they were.
-fn clear_session_trust() -> Result<(), String> {
-    match fs::remove_file(SESSION_TRUST_PATH) {
+/// A certificate trusted once belonged to the profile as it was.
+fn clear_session_trust(id: &ProfileId) -> Result<(), String> {
+    let path = session_trust_path(id);
+    match fs::remove_file(&path) {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("{SESSION_TRUST_PATH}: {err}"))
+            Err(format!("{}: {err}", path.display()))
         }
         _ => Ok(()),
     }

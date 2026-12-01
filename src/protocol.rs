@@ -51,7 +51,7 @@ pub struct Request {
 /// How to log in.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Login {
-    /// Let openfortivpn receive the SAML redirect on `127.0.0.1:8020` (`--saml-login`).
+    /// Let openfortivpn receive the SAML redirect on 127.0.0.1 (`--saml-login`).
     Saml,
     /// Username and password, written to openfortivpn's root-only config file.
     Password(Credentials),
@@ -231,7 +231,7 @@ pub struct UntrustedCert {
 pub enum HelperError {
     /// No gateway config, or it could not be read.
     NotConfigured,
-    /// Another helper already runs a tunnel.
+    /// Another helper already runs a tunnel for this profile.
     Busy,
     /// The request line was missing or invalid.
     BadRequest,
@@ -242,8 +242,8 @@ pub enum HelperError {
 /// What the helper reports on stdout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// openfortivpn waits for the SAML redirect; the applet opens the login page now.
-    SamlReady,
+    /// openfortivpn waits for the SAML redirect on this port of 127.0.0.1.
+    SamlReady(u16),
     /// The browser delivered the SAML login to openfortivpn; the login page is done.
     SamlReceived,
     /// The tunnel is up.
@@ -264,7 +264,7 @@ impl Event {
     /// fields are replaced by spaces, so a field can never start a new field or line.
     pub fn to_line(&self) -> String {
         let fields: Vec<String> = match self {
-            Self::SamlReady => vec!["saml-ready".into()],
+            Self::SamlReady(port) => vec!["saml-ready".into(), port.to_string()],
             Self::SamlReceived => vec!["saml-received".into()],
             Self::Up => vec!["up".into()],
             Self::CertUntrusted(cert) => vec![
@@ -303,7 +303,9 @@ impl Event {
         let line = line.trim_end_matches(['\n', '\r']);
         let fields: Vec<&str> = line.split('\t').collect();
         let event = match fields.as_slice() {
-            ["saml-ready"] => Self::SamlReady,
+            // Without a port: a helper from before the port was chosen.
+            ["saml-ready"] => Self::SamlReady(crate::saml::DEFAULT_PORT),
+            ["saml-ready", port] => Self::SamlReady(port.parse().ok()?),
             ["saml-received"] => Self::SamlReceived,
             ["up"] => Self::Up,
             ["cert-untrusted", digest, subject, issuer] => Self::CertUntrusted(UntrustedCert {
@@ -424,7 +426,7 @@ mod tests {
     #[test]
     fn events_round_trip() {
         let events = [
-            Event::SamlReady,
+            Event::SamlReady(8021),
             Event::SamlReceived,
             Event::Up,
             Event::CertUntrusted(UntrustedCert {
@@ -463,6 +465,8 @@ mod tests {
     fn unknown_events_are_skipped() {
         assert_eq!(Event::parse("something-new\tx"), None);
         assert_eq!(Event::parse("exited\tx"), None);
+        assert_eq!(Event::parse("saml-ready"), Some(Event::SamlReady(8020)));
+        assert_eq!(Event::parse("saml-ready\tx"), None);
         assert_eq!(Event::parse("cert-untrusted\tnot-hex\ta\tb"), None);
     }
 }

@@ -8,19 +8,26 @@
 //! keeps the id; openfortivpn is started afterwards and gets the id as if the browser had
 //! followed the redirect.
 //!
+//! Since the agent hands the id over itself, openfortivpn need not listen on the port the
+//! gateway redirects to: tunnels starting at the same time each get their own port.
+//!
 //! ```
 //! use cosmic_applet_fortivpn::saml::SamlId;
 //!
 //! let id = SamlId::from_redirect("http://127.0.0.1:8020/?id=abc123").unwrap();
 //! assert_eq!(id.as_str(), "abc123");
-//! assert!(id.request().starts_with("GET /?id=abc123 HTTP/1.1\r\n"));
+//! assert!(id.request(8021).starts_with("GET /?id=abc123 HTTP/1.1\r\nHost: 127.0.0.1:8021\r\n"));
 //! assert_eq!(SamlId::from_redirect("https://vpn.example.com/?id=abc123"), None);
 //! ```
 
 use std::fmt;
 
-/// Where openfortivpn listens for the redirect (its default `saml-port`).
-pub const LISTENER_ADDR: &str = "127.0.0.1:8020";
+/// The port the gateway redirects to: openfortivpn's default `saml-port`. The login in the
+/// system browser only works with openfortivpn listening there.
+pub const DEFAULT_PORT: u16 = 8020;
+
+/// The ports the helper picks from for openfortivpn's listener.
+pub const PORTS: std::ops::RangeInclusive<u16> = DEFAULT_PORT..=DEFAULT_PORT + 15;
 
 /// Start of the redirect URL to the listener.
 pub const LISTENER_URL: &str = "http://127.0.0.1:8020/";
@@ -58,10 +65,10 @@ impl SamlId {
         &self.0
     }
 
-    /// The HTTP request the browser would send to the listener.
-    pub fn request(&self) -> String {
+    /// The HTTP request the browser would send to the listener on `port`.
+    pub fn request(&self, port: u16) -> String {
         format!(
-            "GET /?id={} HTTP/1.1\r\nHost: {LISTENER_ADDR}\r\nConnection: close\r\n\r\n",
+            "GET /?id={} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n",
             self.0
         )
     }
@@ -106,7 +113,7 @@ mod tests {
     #[test]
     fn request_fits_openfortivpns_read() {
         let id = SamlId::parse(&"a".repeat(MAX_ID_LEN)).unwrap();
-        assert!(id.request().len() < 1023);
+        assert!(id.request(u16::MAX).len() < 1023);
     }
 
     #[test]

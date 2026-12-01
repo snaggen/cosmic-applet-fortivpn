@@ -10,6 +10,7 @@ mod agent;
 mod applet;
 mod bus;
 mod client;
+mod conflict;
 mod keyring;
 mod liveness;
 mod localize;
