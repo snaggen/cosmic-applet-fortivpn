@@ -290,15 +290,19 @@ fn fetch_certificate(gateway: &Gateway) -> Result<Seen, String> {
     let address = format!("{}:{}", gateway.host, gateway.port);
     let mut socket = connect(&address)?;
     // The recorder rejects every certificate after looking at it, so the handshake always
-    // ends in an error once the certificate has been seen.
+    // ends in an error once the certificate has been seen. An error before that says why no
+    // certificate came.
+    let mut failure = None;
     while conn.is_handshaking() {
-        if conn.complete_io(&mut socket).is_err() {
+        if let Err(err) = conn.complete_io(&mut socket) {
+            failure = Some(err);
             break;
         }
     }
-    recorder
-        .take()
-        .ok_or_else(|| format!("{address}: no certificate received"))
+    recorder.take().ok_or_else(|| match failure {
+        Some(err) => format!("{address}: no certificate received: {err}"),
+        None => format!("{address}: no certificate received"),
+    })
 }
 
 fn connect(address: &str) -> Result<TcpStream, String> {
@@ -527,8 +531,9 @@ mod tests {
     #[ignore]
     fn live_incomplete_chain_is_completed() {
         let gateway: Gateway = "incomplete-chain.badssl.com:443".parse().unwrap();
-        let Ok(CertCheck::Completed { intermediate, leaf }) = check(&gateway) else {
-            panic!("expected a completed chain");
+        let result = check(&gateway);
+        let Ok(CertCheck::Completed { intermediate, leaf }) = result else {
+            panic!("expected a completed chain, got {result:?}");
         };
         assert_eq!(
             verify_with_intermediate(&gateway, &intermediate),
