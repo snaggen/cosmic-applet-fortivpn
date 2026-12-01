@@ -13,7 +13,7 @@ use cosmic::iced::{
     stream,
 };
 use tokio::sync::mpsc;
-use zbus::zvariant::OwnedFd;
+use zbus::OwnedFd;
 
 #[zbus::proxy(
     interface = "org.freedesktop.login1.Manager",

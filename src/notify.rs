@@ -3,7 +3,7 @@
 //! Desktop notifications through `org.freedesktop.Notifications`.
 
 use std::collections::HashMap;
-use zbus::zvariant::Value;
+use zbus::Variant;
 
 #[zbus::proxy(
     interface = "org.freedesktop.Notifications",
@@ -20,7 +20,7 @@ trait Notifications {
         summary: &str,
         body: &str,
         actions: &[&str],
-        hints: HashMap<&str, Value<'_>>,
+        hints: HashMap<&str, Variant<'_>>,
         expire_timeout: i32,
     ) -> zbus::Result<u32>;
 }
@@ -39,9 +39,9 @@ pub async fn show(notification: Notification, desktop_entry: &str) -> Result<(),
         let connection = zbus::Connection::session().await?;
         let proxy = NotificationsProxy::new(&connection).await?;
         let hints = HashMap::from([
-            ("desktop-entry", Value::from(desktop_entry)),
+            ("desktop-entry", Variant::from(desktop_entry)),
             // Normal urgency: it reports a change, nothing needs an answer.
-            ("urgency", Value::from(1u8)),
+            ("urgency", Variant::from(1u8)),
         ]);
         proxy
             .notify(

@@ -55,8 +55,8 @@ async fn watch(output: &mut Sender<ClientUpdate>) -> zbus::Result<()> {
         .build()
         .await?;
     let props = PropertiesProxy::builder(&connection)
-        .destination(NAME)?
-        .path(PATH)?
+        .destination(NAME)
+        .path(PATH)
         .cache_properties(CacheProperties::No)
         .build()
         .await?;

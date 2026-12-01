@@ -19,9 +19,9 @@ use cosmic_applet_fortivpn::{
 use std::{collections::HashMap, time::SystemTime};
 use tokio::sync::mpsc;
 use zbus::{
+    OwnedVariant,
     fdo::{RequestNameFlags, RequestNameReply},
     object_server::InterfaceRef,
-    zvariant::OwnedValue,
 };
 
 /// Well-known bus name of the agent.
@@ -308,7 +308,7 @@ impl Snapshot {
 
     /// Builds a snapshot from the agent's properties (`GetAll`). Missing or mistyped
     /// properties keep their defaults.
-    pub fn from_properties(props: &HashMap<String, OwnedValue>) -> Self {
+    pub fn from_properties(props: &HashMap<String, OwnedVariant>) -> Self {
         let string = |key: &str| {
             props
                 .get(key)
@@ -588,12 +588,10 @@ async fn run_server(mut output: cosmic::iced::futures::channel::mpsc::Sender<Bus
         snapshot: Snapshot::default(),
     };
 
-    let connection = match zbus::connection::Builder::session()
-        .and_then(|builder| builder.serve_at(PATH, iface))
-    {
-        Ok(builder) => builder.build().await,
-        Err(err) => Err(err),
-    };
+    let connection = zbus::connection::Builder::session()
+        .serve_at(PATH, iface)
+        .build()
+        .await;
     let connection = match connection {
         Ok(connection) => connection,
         Err(err) => {
@@ -602,7 +600,7 @@ async fn run_server(mut output: cosmic::iced::futures::channel::mpsc::Sender<Bus
         }
     };
     match connection
-        .request_name_with_flags(NAME, RequestNameFlags::DoNotQueue.into())
+        .request_name_with_flags(NAME, RequestNameFlags::DO_NOT_QUEUE)
         .await
     {
         Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {}
@@ -794,7 +792,7 @@ mod tests {
             .with_profiles(&profiles, None)
             .with_configure(true, Some("denied"))
             .with_settings(true, true);
-        let value = |v: zbus::zvariant::Value<'_>| OwnedValue::try_from(v).unwrap();
+        let value = |v: zbus::Variant<'_>| OwnedVariant::try_from(v).unwrap();
         let connections: Vec<ConnectionTuple> = snapshot
             .connections
             .iter()
@@ -805,7 +803,7 @@ mod tests {
             .iter()
             .map(ProfileInfo::to_tuple)
             .collect();
-        let props: HashMap<String, OwnedValue> = [
+        let props: HashMap<String, OwnedVariant> = [
             ("State", value(snapshot.state.as_str().into())),
             ("Connections", value(connections.into())),
             ("Profiles", value(profile_list.into())),

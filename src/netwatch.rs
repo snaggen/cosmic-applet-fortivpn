@@ -71,7 +71,9 @@ async fn run(mut output: Sender<Change>) {
 }
 
 async fn watch(output: &mut Sender<Change>) -> io::Result<()> {
-    let socket = AsyncFd::new(open()?)?;
+    // SAFETY: the `OwnedFd` owns the socket, which stays open and the same for as long as the
+    // `AsyncFd` holds it; its `as_raw_fd` always returns that descriptor.
+    let socket = unsafe { AsyncFd::register(open()?) }?;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         // Wait for the first change, then gather until it is quiet.
